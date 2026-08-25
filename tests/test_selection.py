@@ -7,14 +7,21 @@ from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from astrbot_plugin_music_pro.main import MusicPlugin
+from astrbot_plugin_music_pro.main import MusicPlugin, PendingSelection
 
 
 class FakeEvent:
-    def __init__(self, message="1", sender="user", group="group"):
+    def __init__(
+        self,
+        message="1",
+        sender="user",
+        group="group",
+        message_id=202,
+    ):
         self.message_str = message
         self.sender = sender
         self.group = group
+        self.message_obj = SimpleNamespace(message_id=message_id)
         self.sent = []
         self.stopped = False
 
@@ -73,14 +80,21 @@ def test_numeric_reply_sends_selected_song_and_clears_pending():
         event = FakeEvent(message="2")
         songs = [{"id": 1}, {"id": 2}]
         key = plugin._selection_key(event)
-        plugin._pending_selections[key] = songs
+        plugin._pending_selections[key] = PendingSelection(
+            songs=songs,
+            prompt_message_id=101,
+        )
         timeout_task = asyncio.create_task(asyncio.sleep(60))
         plugin._selection_timeouts[key] = timeout_task
 
         await plugin.on_selection(event)
         await asyncio.gather(timeout_task, return_exceptions=True)
 
-        plugin._send_song.assert_awaited_once_with(event, songs[1])
+        plugin._send_song.assert_awaited_once_with(
+            event,
+            songs[1],
+            cleanup_message_ids=(101, 202),
+        )
         assert key not in plugin._pending_selections
         assert event.stopped
 
@@ -92,7 +106,7 @@ def test_out_of_range_reply_keeps_pending_selection():
         plugin = make_plugin()
         event = FakeEvent(message="3")
         key = plugin._selection_key(event)
-        plugin._pending_selections[key] = [{"id": 1}]
+        plugin._pending_selections[key] = PendingSelection(songs=[{"id": 1}])
 
         await plugin.on_selection(event)
 
@@ -113,12 +127,17 @@ def test_song_delivery_sends_card_and_voice():
             get_cover=AsyncMock(return_value="https://music.example/cover.jpg"),
         )
         plugin._send_card = AsyncMock(return_value=True)
-        plugin._send_voice_loading_notice = AsyncMock()
+        plugin._send_voice_loading_notice = AsyncMock(return_value=303)
         plugin._send_voice = AsyncMock(return_value=True)
+        plugin._recall_messages = AsyncMock()
         event = FakeEvent()
         song = {"id": 1, "name": "Song", "artist": "Artist"}
 
-        await plugin._send_song(event, song)
+        await plugin._send_song(
+            event,
+            song,
+            cleanup_message_ids=(101, 202),
+        )
 
         plugin._send_card.assert_awaited_once_with(
             event,
@@ -132,6 +151,10 @@ def test_song_delivery_sends_card_and_voice():
             "https://music.example/song.mp3",
         )
         plugin._send_voice_loading_notice.assert_awaited_once_with(event)
+        assert plugin._recall_messages.await_args_list == [
+            ((event, 101, 202), {}),
+            ((event, 303), {}),
+        ]
         assert event.stopped
 
     asyncio.run(scenario())
@@ -194,5 +217,43 @@ def test_loading_notice_uses_quality_estimate():
 
         assert "无损音质" in event.sent[0]
         assert "20～60 秒" in event.sent[0]
+
+    asyncio.run(scenario())
+
+
+def test_loading_notice_returns_trackable_message_id():
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        plugin.music = SimpleNamespace(audio_quality="exhigh")
+        plugin._is_aiocqhttp_event = lambda event: True
+        plugin._send_aiocqhttp_message = AsyncMock(return_value=303)
+        event = FakeEvent()
+
+        message_id = await plugin._send_voice_loading_notice(event)
+
+        assert message_id == 303
+
+    asyncio.run(scenario())
+
+
+def test_search_list_message_id_is_stored_for_recall():
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        songs = [{"id": 1, "name": "Song", "artist": "Artist"}]
+        plugin.music = SimpleNamespace(
+            configuration_error="",
+            search=AsyncMock(return_value=songs),
+            format_search_result=lambda value: "search results",
+        )
+        plugin._is_aiocqhttp_event = lambda event: True
+        plugin._send_aiocqhttp_message = AsyncMock(return_value=101)
+        plugin._set_pending_selection = AsyncMock()
+        event = FakeEvent(message="/点歌 Song")
+
+        yielded = [result async for result in plugin.on_search(event)]
+
+        assert yielded == []
+        plugin._set_pending_selection.assert_awaited_once_with(event, songs, 101)
+        assert event.stopped
 
     asyncio.run(scenario())

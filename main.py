@@ -1,5 +1,7 @@
 import asyncio
 import json
+from dataclasses import dataclass
+from typing import Any
 
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.star import Context, Star, register
@@ -28,6 +30,12 @@ QUALITY_DISPLAY_NAMES = {
 }
 
 
+@dataclass
+class PendingSelection:
+    songs: list[dict]
+    prompt_message_id: Any = None
+
+
 @register("music_pro", "一只小白", "点歌插件Pro", "v1.3.0")
 class MusicPlugin(Star):
 
@@ -39,7 +47,7 @@ class MusicPlugin(Star):
 
         self.music = MusicAPI(base_url, audio_quality=audio_quality)
         self.signer = CardSigner()
-        self._pending_selections: dict[str, list[dict]] = {}
+        self._pending_selections: dict[str, PendingSelection] = {}
         self._selection_timeouts: dict[str, asyncio.Task] = {}
 
     async def terminate(self):
@@ -70,19 +78,21 @@ class MusicPlugin(Star):
         chat_id = f"group:{group_id}" if group_id else f"private:{sender_id}"
         return f"{platform_id}:{chat_id}:user:{sender_id}"
 
-    def _clear_pending_selection(self, key: str) -> list[dict] | None:
-        songs = self._pending_selections.pop(key, None)
+    def _clear_pending_selection(self, key: str) -> PendingSelection | None:
+        pending = self._pending_selections.pop(key, None)
         timeout_task = self._selection_timeouts.pop(key, None)
         if timeout_task and timeout_task is not asyncio.current_task():
             timeout_task.cancel()
-        return songs
+        return pending
 
     async def _expire_selection(self, key: str, event: AstrMessageEvent) -> None:
         try:
             await asyncio.sleep(60)
             if key not in self._pending_selections:
                 return
-            self._clear_pending_selection(key)
+            pending = self._clear_pending_selection(key)
+            if pending and pending.prompt_message_id is not None:
+                await self._recall_messages(event, pending.prompt_message_id)
             await event.send(
                 event.plain_result("选歌时间到啦，请重新告诉亚托莉：/点歌 歌名")
             )
@@ -91,14 +101,20 @@ class MusicPlugin(Star):
         except Exception as e:
             logger.warning(f"发送点歌超时提示失败: {e}")
 
-    def _set_pending_selection(
+    async def _set_pending_selection(
         self,
         event: AstrMessageEvent,
         songs: list[dict],
+        prompt_message_id: Any = None,
     ) -> None:
         key = self._selection_key(event)
-        self._clear_pending_selection(key)
-        self._pending_selections[key] = songs
+        previous = self._clear_pending_selection(key)
+        if previous and previous.prompt_message_id is not None:
+            await self._recall_messages(event, previous.prompt_message_id)
+        self._pending_selections[key] = PendingSelection(
+            songs=songs,
+            prompt_message_id=prompt_message_id,
+        )
         self._selection_timeouts[key] = asyncio.create_task(
             self._expire_selection(key, event)
         )
@@ -113,24 +129,79 @@ class MusicPlugin(Star):
             return False
         return isinstance(event, AiocqhttpMessageEvent)
 
+    @staticmethod
+    def _extract_message_id(response: Any) -> Any:
+        if isinstance(response, dict):
+            if response.get("message_id") is not None:
+                return response["message_id"]
+            data = response.get("data")
+            if isinstance(data, dict):
+                return data.get("message_id")
+        message_id = getattr(response, "message_id", None)
+        if message_id is not None:
+            return message_id
+        data = getattr(response, "data", None)
+        if isinstance(data, dict):
+            return data.get("message_id")
+        return getattr(data, "message_id", None)
+
+    @staticmethod
+    def _event_message_id(event: AstrMessageEvent) -> Any:
+        return getattr(getattr(event, "message_obj", None), "message_id", None)
+
+    @staticmethod
+    def _ensure_onebot_success(response: Any, action: str) -> None:
+        if not isinstance(response, dict):
+            return
+        status = response.get("status")
+        retcode = response.get("retcode")
+        if status not in {None, "ok", "async"} or retcode not in {None, 0}:
+            raise RuntimeError(f"OneBot {action} 调用失败: {response!r}")
+
+    async def _send_aiocqhttp_message(
+        self,
+        event: AstrMessageEvent,
+        message: list[dict],
+    ) -> Any:
+        payloads = {"message": message}
+        if event.is_private_chat():
+            action = "send_private_msg"
+            payloads["user_id"] = event.get_sender_id()
+        else:
+            action = "send_group_msg"
+            payloads["group_id"] = event.get_group_id()
+        response = await event.bot.api.call_action(action, **payloads)
+        self._ensure_onebot_success(response, action)
+        return self._extract_message_id(response)
+
+    async def _recall_messages(self, event: AstrMessageEvent, *message_ids: Any) -> None:
+        if not self._is_aiocqhttp_event(event):
+            return
+        for message_id in message_ids:
+            if message_id is None:
+                continue
+            try:
+                response = await event.bot.api.call_action(
+                    "delete_msg",
+                    message_id=message_id,
+                )
+                self._ensure_onebot_success(response, "delete_msg")
+            except Exception as e:
+                logger.warning(f"撤回消息 {message_id} 失败: {e}")
+
     async def _send_voice(self, event: AstrMessageEvent, song: dict, audio: str) -> bool:
         title = f"亚托莉为你播放：{song['name']} - {song['artist']}"
 
         # 直接把 URL 交给 OneBot/NapCat，避免 AstrBot 先下载再转 Base64。
         if self._is_aiocqhttp_event(event):
-            payloads = {
-                "message": [
-                    {"type": "text", "data": {"text": title}},
-                    {"type": "record", "data": {"file": audio}},
-                ]
-            }
             try:
-                if event.is_private_chat():
-                    payloads["user_id"] = event.get_sender_id()
-                    await event.bot.api.call_action("send_private_msg", **payloads)
-                else:
-                    payloads["group_id"] = event.get_group_id()
-                    await event.bot.api.call_action("send_group_msg", **payloads)
+                await self._send_aiocqhttp_message(
+                    event,
+                    [
+                        {"type": "text", "data": {"text": title}},
+                        {"type": "record", "data": {"file": audio}},
+                    ],
+                )
                 return True
             except Exception as e:
                 logger.warning(f"语音直链发送失败，将尝试 Base64 兼容路径: {e}")
@@ -145,17 +216,29 @@ class MusicPlugin(Star):
             logger.warning(f"语音发送失败，将回退为文本链接: {e}")
             return False
 
-    async def _send_voice_loading_notice(self, event: AstrMessageEvent) -> None:
+    async def _send_voice_loading_notice(self, event: AstrMessageEvent) -> Any:
         quality = self.music.audio_quality
         low, high = VOICE_LOADING_ESTIMATES.get(quality, (10, 30))
         quality_name = QUALITY_DISPLAY_NAMES.get(quality, quality)
+        text = (
+            f"语音正在加载中～{quality_name}预计需要 {low}～{high} 秒，"
+            "亚托莉马上回来♪"
+        )
+
+        if self._is_aiocqhttp_event(event):
+            try:
+                return await self._send_aiocqhttp_message(
+                    event,
+                    [{"type": "text", "data": {"text": text}}],
+                )
+            except Exception as e:
+                logger.warning(f"直发语音加载提示失败，将使用兼容路径: {e}")
+
         try:
-            await event.send(event.plain_result(
-                f"语音正在加载中～{quality_name}预计需要 {low}～{high} 秒，"
-                "亚托莉马上回来♪"
-            ))
+            await event.send(event.plain_result(text))
         except Exception as e:
             logger.warning(f"发送语音加载提示失败: {e}")
+        return None
 
     async def _send_card(
         self,
@@ -179,27 +262,27 @@ class MusicPlugin(Star):
             if not card:
                 return False
 
-            payloads = {
-                "message": [
+            await self._send_aiocqhttp_message(
+                event,
+                [
                     {
                         "type": "json",
                         "data": {"data": json.dumps(card, ensure_ascii=False)},
                     }
-                ]
-            }
-            if event.is_private_chat():
-                payloads["user_id"] = event.get_sender_id()
-                await event.bot.api.call_action("send_private_msg", **payloads)
-            else:
-                payloads["group_id"] = event.get_group_id()
-                await event.bot.api.call_action("send_group_msg", **payloads)
+                ],
+            )
             return True
         except Exception as e:
             logger.warning(f"Ark 卡片发送失败，继续尝试语音: {e}")
             return False
 
     # ---------- 发送歌曲 ----------
-    async def _send_song(self, event: AstrMessageEvent, song: dict):
+    async def _send_song(
+        self,
+        event: AstrMessageEvent,
+        song: dict,
+        cleanup_message_ids: tuple[Any, ...] = (),
+    ):
         """发送歌曲卡片和语音，失败时降级为文本链接。"""
         logger.info(f"正在获取《{song['name']}》的播放链接...")
 
@@ -215,9 +298,15 @@ class MusicPlugin(Star):
 
         # aiocqhttp 会先发送卡片，但无论卡片是否成功都继续发送语音。
         card_sent = await self._send_card(event, song, audio, cover)
+        loading_message_id = None
         if card_sent:
-            await self._send_voice_loading_notice(event)
-        if await self._send_voice(event, song, audio):
+            await self._recall_messages(event, *cleanup_message_ids)
+            loading_message_id = await self._send_voice_loading_notice(event)
+
+        voice_sent = await self._send_voice(event, song, audio)
+        if loading_message_id is not None:
+            await self._recall_messages(event, loading_message_id)
+        if voice_sent:
             event.stop_event()
             return
 
@@ -231,26 +320,33 @@ class MusicPlugin(Star):
     @filter.regex(r"^\d+$", priority=1000)
     async def on_selection(self, event: AstrMessageEvent):
         key = self._selection_key(event)
-        songs = self._pending_selections.get(key)
-        if not songs:
+        pending = self._pending_selections.get(key)
+        if not pending:
             return
 
         idx = int(event.message_str.strip()) - 1
-        if idx < 0 or idx >= len(songs):
+        if idx < 0 or idx >= len(pending.songs):
             await event.send(
                 event.plain_result(
-                    f"这个序号不对哦，请回复 1 到 {len(songs)} 之间的数字"
+                    f"这个序号不对哦，请回复 1 到 {len(pending.songs)} 之间的数字"
                 )
             )
             event.stop_event()
             return
 
-        songs = self._clear_pending_selection(key)
-        if not songs:
+        pending = self._clear_pending_selection(key)
+        if not pending:
             return
         event.stop_event()
         logger.info(f"收到选歌序号 {idx + 1}，开始发送歌曲")
-        await self._send_song(event, songs[idx])
+        await self._send_song(
+            event,
+            pending.songs[idx],
+            cleanup_message_ids=(
+                pending.prompt_message_id,
+                self._event_message_id(event),
+            ),
+        )
 
     @filter.command("点歌")
     async def on_search(self, event: AstrMessageEvent):
@@ -272,8 +368,21 @@ class MusicPlugin(Star):
             return
 
         songs = songs[:10]
-        self._set_pending_selection(event, songs)
-        yield event.plain_result(self.music.format_search_result(songs))
+        search_result = self.music.format_search_result(songs)
+        prompt_message_id = None
+        if self._is_aiocqhttp_event(event):
+            try:
+                prompt_message_id = await self._send_aiocqhttp_message(
+                    event,
+                    [{"type": "text", "data": {"text": search_result}}],
+                )
+            except Exception as e:
+                logger.warning(f"直发点歌列表失败，将使用兼容路径: {e}")
+                yield event.plain_result(search_result)
+        else:
+            yield event.plain_result(search_result)
+
+        await self._set_pending_selection(event, songs, prompt_message_id)
         event.stop_event()
 
     # ========== LLM 工具函数 ==========
@@ -299,10 +408,14 @@ class MusicPlugin(Star):
 
         cover = await self.music.get_cover(song["id"])
         card_sent = await self._send_card(event, song, audio, cover)
+        loading_message_id = None
         if card_sent:
-            await self._send_voice_loading_notice(event)
+            loading_message_id = await self._send_voice_loading_notice(event)
 
-        if await self._send_voice(event, song, audio):
+        voice_sent = await self._send_voice(event, song, audio)
+        if loading_message_id is not None:
+            await self._recall_messages(event, loading_message_id)
+        if voice_sent:
             return f"亚托莉已经为你播放《{song['name']}》- {song['artist']}啦！"
 
         # 最终兜底：返回文本信息
