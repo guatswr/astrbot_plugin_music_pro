@@ -1,21 +1,5 @@
 import asyncio
-import sys
-import types
 from unittest.mock import AsyncMock
-
-
-try:
-    import astrbot.api  # noqa: F401
-except ModuleNotFoundError:
-    astrbot = types.ModuleType("astrbot")
-    astrbot_api = types.ModuleType("astrbot.api")
-    astrbot_api.logger = types.SimpleNamespace(
-        error=lambda *args, **kwargs: None,
-        warning=lambda *args, **kwargs: None,
-    )
-    astrbot.api = astrbot_api
-    sys.modules["astrbot"] = astrbot
-    sys.modules["astrbot.api"] = astrbot_api
 
 from core.music_api import MusicAPI
 

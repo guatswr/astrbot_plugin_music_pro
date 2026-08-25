@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 from astrbot.api.event import filter, AstrMessageEvent
@@ -6,10 +7,6 @@ from astrbot.api import logger
 from astrbot.api.message_components import Plain
 from astrbot.core.message.components import Record
 from astrbot.core.config.astrbot_config import AstrBotConfig
-from astrbot.core.utils.session_waiter import (
-    SessionController,
-    session_waiter,
-)
 
 from .core.music_api import MusicAPI
 from .core.card_signer import CardSigner
@@ -25,8 +22,17 @@ class MusicPlugin(Star):
     
         self.music = MusicAPI(base_url)
         self.signer = CardSigner()
+        self._pending_selections: dict[str, list[dict]] = {}
+        self._selection_timeouts: dict[str, asyncio.Task] = {}
 
     async def terminate(self):
+        timeout_tasks = list(self._selection_timeouts.values())
+        for task in timeout_tasks:
+            task.cancel()
+        if timeout_tasks:
+            await asyncio.gather(*timeout_tasks, return_exceptions=True)
+        self._pending_selections.clear()
+        self._selection_timeouts.clear()
         await self.music.close()
         await self.signer.close()
 
@@ -37,6 +43,48 @@ class MusicPlugin(Star):
             if text.startswith(prefix):
                 return text[len(prefix):].strip()
         return text
+
+    @staticmethod
+    def _selection_key(event: AstrMessageEvent) -> str:
+        """Build a stable, per-user chat key independent of unique_session."""
+        platform_id = event.get_platform_id()
+        sender_id = event.get_sender_id()
+        group_id = event.get_group_id()
+        chat_id = f"group:{group_id}" if group_id else f"private:{sender_id}"
+        return f"{platform_id}:{chat_id}:user:{sender_id}"
+
+    def _clear_pending_selection(self, key: str) -> list[dict] | None:
+        songs = self._pending_selections.pop(key, None)
+        timeout_task = self._selection_timeouts.pop(key, None)
+        if timeout_task and timeout_task is not asyncio.current_task():
+            timeout_task.cancel()
+        return songs
+
+    async def _expire_selection(self, key: str, event: AstrMessageEvent) -> None:
+        try:
+            await asyncio.sleep(60)
+            if key not in self._pending_selections:
+                return
+            self._clear_pending_selection(key)
+            await event.send(
+                event.plain_result("点歌已超时，请重新发送 /点歌 歌名")
+            )
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            logger.warning(f"发送点歌超时提示失败: {e}")
+
+    def _set_pending_selection(
+        self,
+        event: AstrMessageEvent,
+        songs: list[dict],
+    ) -> None:
+        key = self._selection_key(event)
+        self._clear_pending_selection(key)
+        self._pending_selections[key] = songs
+        self._selection_timeouts[key] = asyncio.create_task(
+            self._expire_selection(key, event)
+        )
 
     @staticmethod
     def _is_aiocqhttp_event(event: AstrMessageEvent) -> bool:
@@ -123,6 +171,28 @@ class MusicPlugin(Star):
         event.stop_event()
 
     # ---------- /点歌 ----------
+    @filter.regex(r"^\d+$", priority=1000)
+    async def on_selection(self, event: AstrMessageEvent):
+        key = self._selection_key(event)
+        songs = self._pending_selections.get(key)
+        if not songs:
+            return
+
+        idx = int(event.message_str.strip()) - 1
+        if idx < 0 or idx >= len(songs):
+            await event.send(
+                event.plain_result(f"请输入 1 到 {len(songs)} 之间的数字")
+            )
+            event.stop_event()
+            return
+
+        songs = self._clear_pending_selection(key)
+        if not songs:
+            return
+        event.stop_event()
+        logger.info(f"收到选歌序号 {idx + 1}，开始发送歌曲")
+        await self._send_song(event, songs[idx])
+
     @filter.command("点歌")
     async def on_search(self, event: AstrMessageEvent):
         ''' /点歌 名称'''
@@ -143,29 +213,8 @@ class MusicPlugin(Star):
             return
 
         songs = songs[:10]
+        self._set_pending_selection(event, songs)
         yield event.plain_result(self.music.format_search_result(songs))
-
-        # 等待用户选择
-        @session_waiter(timeout=60)
-        async def waiter(controller: SessionController, event: AstrMessageEvent):
-            txt = event.message_str.strip()
-            if not txt.isdigit():
-                await event.send(event.plain_result("请回复歌曲前的数字序号"))
-                return
-            idx = int(txt) - 1
-            if idx < 0 or idx >= len(songs):
-                await event.send(event.plain_result(f"请输入 1 到 {len(songs)} 之间的数字"))
-                return
-            
-            controller.stop()
-            song = songs[idx]
-            await self._send_song(event, song)
-
-        try:
-            await waiter(event)
-        except TimeoutError:
-            yield event.plain_result("点歌已超时，请重新发送 /点歌 歌名")
-        
         event.stop_event()
 
     # ========== LLM 工具函数 ==========

@@ -1,0 +1,65 @@
+import sys
+import types
+
+
+try:
+    import astrbot.api  # noqa: F401
+except ModuleNotFoundError:
+    class Logger:
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: None
+
+    class Decorators:
+        @staticmethod
+        def _decorator(*args, **kwargs):
+            return lambda func: func
+
+        command = _decorator
+        llm_tool = _decorator
+        regex = _decorator
+
+    class Star:
+        def __init__(self, context=None):
+            self.context = context
+
+    class Plain:
+        def __init__(self, text):
+            self.text = text
+
+    class Record:
+        @classmethod
+        def fromURL(cls, url):
+            return cls()
+
+    def register(*args, **kwargs):
+        return lambda cls: cls
+
+    modules = {
+        name: types.ModuleType(name)
+        for name in (
+            "astrbot",
+            "astrbot.api",
+            "astrbot.api.event",
+            "astrbot.api.star",
+            "astrbot.api.message_components",
+            "astrbot.core",
+            "astrbot.core.message",
+            "astrbot.core.message.components",
+            "astrbot.core.config",
+            "astrbot.core.config.astrbot_config",
+        )
+    }
+    for name, module in modules.items():
+        if name in {"astrbot", "astrbot.api", "astrbot.core"}:
+            module.__path__ = []
+        sys.modules[name] = module
+
+    modules["astrbot.api"].logger = Logger()
+    modules["astrbot.api.event"].filter = Decorators()
+    modules["astrbot.api.event"].AstrMessageEvent = object
+    modules["astrbot.api.star"].Context = object
+    modules["astrbot.api.star"].Star = Star
+    modules["astrbot.api.star"].register = register
+    modules["astrbot.api.message_components"].Plain = Plain
+    modules["astrbot.core.message.components"].Record = Record
+    modules["astrbot.core.config.astrbot_config"].AstrBotConfig = dict
