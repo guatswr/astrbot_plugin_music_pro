@@ -5,13 +5,28 @@ from astrbot.api import logger
 
 
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=12, connect=4)
+DEFAULT_AUDIO_QUALITY = "exhigh"
+AUDIO_QUALITY_BITRATES = {
+    "standard": 128000,
+    "higher": 192000,
+    "exhigh": 320000,
+    "lossless": 999000,
+    "hires": 999000,
+}
 
 
 class MusicAPI:
     """网易云音乐 Nodejs API 封装"""
 
-    def __init__(self, base_url: str):
+    def __init__(self, base_url: str, audio_quality: str = DEFAULT_AUDIO_QUALITY):
         self.base_url = (base_url or "").strip().rstrip("/")
+        normalized_quality = str(audio_quality or "").strip().lower()
+        if normalized_quality not in AUDIO_QUALITY_BITRATES:
+            logger.warning(
+                f"不支持的播放音质 {audio_quality!r}，将使用 {DEFAULT_AUDIO_QUALITY}"
+            )
+            normalized_quality = DEFAULT_AUDIO_QUALITY
+        self.audio_quality = normalized_quality
         self._session = None
 
     @property
@@ -126,8 +141,14 @@ class MusicAPI:
     async def get_song_url(self, song_id: int) -> str:
         """优先获取非试听的高音质播放地址，并兼容旧版接口。"""
         requests = (
-            ("song/url/v1", {"id": song_id, "level": "exhigh"}),
-            ("song/url", {"id": song_id, "br": 999000}),
+            (
+                "song/url/v1",
+                {"id": song_id, "level": self.audio_quality},
+            ),
+            (
+                "song/url",
+                {"id": song_id, "br": AUDIO_QUALITY_BITRATES[self.audio_quality]},
+            ),
         )
         preview_url = ""
 

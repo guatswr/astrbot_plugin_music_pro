@@ -4,5 +4,18 @@
         "hint": "填写网易云 Node.js API 根地址，支持 HTTP 或 HTTPS",
         "type": "string",
         "default": ""
+    },
+    "audio_quality": {
+        "description": "播放音质",
+        "hint": "standard 标准；higher 较高；exhigh 极高且兼容性最佳；lossless 无损；hires Hi-Res",
+        "type": "string",
+        "options": [
+            "standard",
+            "higher",
+            "exhigh",
+            "lossless",
+            "hires"
+        ],
+        "default": "exhigh"
     }
 }

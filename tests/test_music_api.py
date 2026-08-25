@@ -54,7 +54,7 @@ def test_song_url_rejects_non_http_values():
 
 
 def test_song_url_falls_back_when_new_api_returns_preview():
-    client = MusicAPI("https://music.example")
+    client = MusicAPI("https://music.example", audio_quality="standard")
     client._get_json = AsyncMock(side_effect=[
         {
             "code": 200,
@@ -76,6 +76,15 @@ def test_song_url_falls_back_when_new_api_returns_preview():
 
     assert result == "https://music.example/full.mp3"
     assert client._get_json.await_count == 2
+    calls = client._get_json.await_args_list
+    assert calls[0].kwargs["params"] == {"id": 1, "level": "standard"}
+    assert calls[1].kwargs["params"] == {"id": 1, "br": 128000}
+
+
+def test_invalid_audio_quality_falls_back_to_exhigh():
+    client = MusicAPI("https://music.example", audio_quality="unknown")
+
+    assert client.audio_quality == "exhigh"
 
 
 def test_search_result_uses_atri_voice():

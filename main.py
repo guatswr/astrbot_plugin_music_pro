@@ -19,8 +19,9 @@ class MusicPlugin(Star):
         super().__init__(context)
         self.cfg = config
         base_url = config.get("nodejs_base_url", "")
-    
-        self.music = MusicAPI(base_url)
+        audio_quality = config.get("audio_quality", "exhigh")
+
+        self.music = MusicAPI(base_url, audio_quality=audio_quality)
         self.signer = CardSigner()
         self._pending_selections: dict[str, list[dict]] = {}
         self._selection_timeouts: dict[str, asyncio.Task] = {}

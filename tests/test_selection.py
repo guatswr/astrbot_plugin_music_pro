@@ -45,6 +45,15 @@ def make_plugin():
     return plugin
 
 
+def test_plugin_injects_configured_audio_quality():
+    plugin = MusicPlugin(None, {
+        "nodejs_base_url": "https://music.example",
+        "audio_quality": "lossless",
+    })
+
+    assert plugin.music.audio_quality == "lossless"
+
+
 def test_selection_key_is_scoped_to_group_and_sender():
     first = FakeEvent(sender="user-a", group="group-a")
     second = FakeEvent(sender="user-b", group="group-a")

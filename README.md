@@ -29,6 +29,10 @@ https://github.com/onexb/astrbot_plugin_music_pro 安装
 
 出于可用性考虑，插件不再内置第三方公网 API 地址。
 
+`audio_quality` 用于选择播放音质，支持 `standard`、`higher`、`exhigh`、
+`lossless` 和 `hires`。默认 `exhigh`，兼顾音质、文件大小和 QQ 语音兼容性；
+无损或 Hi-Res 是否可用取决于账号权限与音乐 API 返回结果。
+
 ## 开发验证
 
 ```bash
