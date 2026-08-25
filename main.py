@@ -12,6 +12,22 @@ from .core.music_api import MusicAPI
 from .core.card_signer import CardSigner
 
 
+VOICE_LOADING_ESTIMATES = {
+    "standard": (5, 15),
+    "higher": (5, 20),
+    "exhigh": (10, 30),
+    "lossless": (20, 60),
+    "hires": (30, 90),
+}
+QUALITY_DISPLAY_NAMES = {
+    "standard": "标准音质",
+    "higher": "较高音质",
+    "exhigh": "极高音质",
+    "lossless": "无损音质",
+    "hires": "Hi-Res 音质",
+}
+
+
 @register("music_pro", "一只小白", "点歌插件Pro", "v1.3.0")
 class MusicPlugin(Star):
 
@@ -98,15 +114,48 @@ class MusicPlugin(Star):
         return isinstance(event, AiocqhttpMessageEvent)
 
     async def _send_voice(self, event: AstrMessageEvent, song: dict, audio: str) -> bool:
+        title = f"亚托莉为你播放：{song['name']} - {song['artist']}"
+
+        # 直接把 URL 交给 OneBot/NapCat，避免 AstrBot 先下载再转 Base64。
+        if self._is_aiocqhttp_event(event):
+            payloads = {
+                "message": [
+                    {"type": "text", "data": {"text": title}},
+                    {"type": "record", "data": {"file": audio}},
+                ]
+            }
+            try:
+                if event.is_private_chat():
+                    payloads["user_id"] = event.get_sender_id()
+                    await event.bot.api.call_action("send_private_msg", **payloads)
+                else:
+                    payloads["group_id"] = event.get_group_id()
+                    await event.bot.api.call_action("send_group_msg", **payloads)
+                return True
+            except Exception as e:
+                logger.warning(f"语音直链发送失败，将尝试 Base64 兼容路径: {e}")
+
         try:
             await event.send(event.chain_result([
-                Plain(f"亚托莉为你播放：{song['name']} - {song['artist']}"),
+                Plain(title),
                 Record.fromURL(audio),
             ]))
             return True
         except Exception as e:
             logger.warning(f"语音发送失败，将回退为文本链接: {e}")
             return False
+
+    async def _send_voice_loading_notice(self, event: AstrMessageEvent) -> None:
+        quality = self.music.audio_quality
+        low, high = VOICE_LOADING_ESTIMATES.get(quality, (10, 30))
+        quality_name = QUALITY_DISPLAY_NAMES.get(quality, quality)
+        try:
+            await event.send(event.plain_result(
+                f"语音正在加载中～{quality_name}预计需要 {low}～{high} 秒，"
+                "亚托莉马上回来♪"
+            ))
+        except Exception as e:
+            logger.warning(f"发送语音加载提示失败: {e}")
 
     async def _send_card(
         self,
@@ -165,7 +214,9 @@ class MusicPlugin(Star):
         cover = await self.music.get_cover(song["id"])
 
         # aiocqhttp 会先发送卡片，但无论卡片是否成功都继续发送语音。
-        await self._send_card(event, song, audio, cover)
+        card_sent = await self._send_card(event, song, audio, cover)
+        if card_sent:
+            await self._send_voice_loading_notice(event)
         if await self._send_voice(event, song, audio):
             event.stop_event()
             return
@@ -247,7 +298,9 @@ class MusicPlugin(Star):
             return f"呜……亚托莉暂时找不到《{song['name']}》的音源"
 
         cover = await self.music.get_cover(song["id"])
-        await self._send_card(event, song, audio, cover)
+        card_sent = await self._send_card(event, song, audio, cover)
+        if card_sent:
+            await self._send_voice_loading_notice(event)
 
         if await self._send_voice(event, song, audio):
             return f"亚托莉已经为你播放《{song['name']}》- {song['artist']}啦！"

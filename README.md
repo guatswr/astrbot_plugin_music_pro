@@ -8,6 +8,7 @@
 - 自动生成网易云音乐 Ark 卡片（点击跳转、在线播放）
 - 发送卡片后继续发送语音，失败时降级为文本链接
 - 优先请求非试听的高音质音源，发送时不主动裁剪
+- aiocqhttp 优先使用 OneBot 直链发送语音，卡片后显示预计加载时间
 - 支持 LLM 调用（对 AI 说"放首歌"即可）
 
 ## 安装
@@ -32,6 +33,7 @@ https://github.com/onexb/astrbot_plugin_music_pro 安装
 `audio_quality` 用于选择播放音质，支持 `standard`、`higher`、`exhigh`、
 `lossless` 和 `hires`。默认 `exhigh`，兼顾音质、文件大小和 QQ 语音兼容性；
 无损或 Hi-Res 是否可用取决于账号权限与音乐 API 返回结果。
+若语音加载仍然较慢，可将该配置调低为 `higher` 或 `standard`。
 
 ## 开发验证
 

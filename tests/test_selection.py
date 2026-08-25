@@ -30,6 +30,12 @@ class FakeEvent:
     def plain_result(self, text):
         return text
 
+    def chain_result(self, chain):
+        return chain
+
+    def is_private_chat(self):
+        return not self.group
+
     async def send(self, result):
         self.sent.append(result)
 
@@ -102,10 +108,12 @@ def test_song_delivery_sends_card_and_voice():
     async def scenario():
         plugin = object.__new__(MusicPlugin)
         plugin.music = SimpleNamespace(
+            audio_quality="exhigh",
             get_song_url=AsyncMock(return_value="https://music.example/song.mp3"),
             get_cover=AsyncMock(return_value="https://music.example/cover.jpg"),
         )
         plugin._send_card = AsyncMock(return_value=True)
+        plugin._send_voice_loading_notice = AsyncMock()
         plugin._send_voice = AsyncMock(return_value=True)
         event = FakeEvent()
         song = {"id": 1, "name": "Song", "artist": "Artist"}
@@ -123,6 +131,68 @@ def test_song_delivery_sends_card_and_voice():
             song,
             "https://music.example/song.mp3",
         )
+        plugin._send_voice_loading_notice.assert_awaited_once_with(event)
         assert event.stopped
+
+    asyncio.run(scenario())
+
+
+def test_aiocqhttp_voice_uses_direct_url():
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        plugin._is_aiocqhttp_event = lambda event: True
+        event = FakeEvent()
+        call_action = AsyncMock()
+        event.bot = SimpleNamespace(api=SimpleNamespace(call_action=call_action))
+        song = {"name": "Song", "artist": "Artist"}
+
+        result = await plugin._send_voice(
+            event,
+            song,
+            "https://music.example/song.mp3",
+        )
+
+        assert result is True
+        payload = call_action.await_args.kwargs
+        assert payload["message"][1] == {
+            "type": "record",
+            "data": {"file": "https://music.example/song.mp3"},
+        }
+        assert event.sent == []
+
+    asyncio.run(scenario())
+
+
+def test_direct_voice_failure_falls_back_to_compatible_send():
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        plugin._is_aiocqhttp_event = lambda event: True
+        event = FakeEvent()
+        call_action = AsyncMock(side_effect=RuntimeError("unsupported URL"))
+        event.bot = SimpleNamespace(api=SimpleNamespace(call_action=call_action))
+        song = {"name": "Song", "artist": "Artist"}
+
+        result = await plugin._send_voice(
+            event,
+            song,
+            "https://music.example/song.mp3",
+        )
+
+        assert result is True
+        assert len(event.sent) == 1
+
+    asyncio.run(scenario())
+
+
+def test_loading_notice_uses_quality_estimate():
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        plugin.music = SimpleNamespace(audio_quality="lossless")
+        event = FakeEvent()
+
+        await plugin._send_voice_loading_notice(event)
+
+        assert "无损音质" in event.sent[0]
+        assert "20～60 秒" in event.sent[0]
 
     asyncio.run(scenario())

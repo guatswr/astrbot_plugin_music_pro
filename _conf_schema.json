@@ -7,7 +7,7 @@
     },
     "audio_quality": {
         "description": "播放音质",
-        "hint": "standard 标准；higher 较高；exhigh 极高且兼容性最佳；lossless 无损；hires Hi-Res",
+        "hint": "standard 标准；higher 较高；exhigh 极高且兼容性最佳；lossless 无损；hires Hi-Res。音质越高，语音加载通常越慢",
         "type": "string",
         "options": [
             "standard",
