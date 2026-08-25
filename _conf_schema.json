@@ -1,7 +1,7 @@
 {
     "nodejs_base_url": {
         "description": "nodejs服务的api根地址",
-        "hint": "填写网易云 Node.js API 根地址；公网必须使用 HTTPS，本机可使用 HTTP",
+        "hint": "填写网易云 Node.js API 根地址，支持 HTTP 或 HTTPS",
         "type": "string",
         "default": ""
     }

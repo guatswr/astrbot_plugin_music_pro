@@ -20,9 +20,12 @@ except ModuleNotFoundError:
 from core.music_api import MusicAPI
 
 
-def test_api_url_requires_https_except_for_localhost():
+def test_api_url_accepts_http_and_https():
     assert MusicAPI("")._api_url("search") == ""
-    assert MusicAPI("http://example.com")._api_url("search") == ""
+    assert (
+        MusicAPI("http://example.com")._api_url("search")
+        == "http://example.com/search"
+    )
     assert (
         MusicAPI("http://localhost:3000/")._api_url("search")
         == "http://localhost:3000/search"

@@ -24,9 +24,9 @@ https://github.com/onexb/astrbot_plugin_music_pro 安装
 
 在插件界面 → 插件设置中配置 `nodejs_base_url`，指向兼容
 [NeteaseCloudMusicApi](https://www.npmjs.com/package/NeteaseCloudMusicApi) 的服务根地址。
-公网服务必须使用 HTTPS；本机服务可使用 `http://localhost:3000`。
+服务地址支持 HTTP 或 HTTPS，例如 `http://localhost:3000`。
 
-出于安全和可用性考虑，插件不再内置第三方公网 API 地址。
+出于可用性考虑，插件不再内置第三方公网 API 地址。
 
 ## 开发验证
 

@@ -20,17 +20,10 @@ class MusicAPI:
             return "未配置 nodejs_base_url"
         try:
             parsed = urlsplit(self.base_url)
-            hostname = parsed.hostname
         except ValueError:
             return "nodejs_base_url 格式无效"
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             return "nodejs_base_url 必须是有效的 HTTP(S) 地址"
-        if parsed.scheme == "http" and hostname not in {
-            "localhost",
-            "127.0.0.1",
-            "::1",
-        }:
-            return "公网 nodejs_base_url 必须使用 HTTPS；HTTP 仅允许本机地址"
         return ""
 
     def _api_url(self, path: str) -> str:
