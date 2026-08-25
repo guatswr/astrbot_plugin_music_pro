@@ -1,4 +1,3 @@
-import asyncio
 import json
 
 from astrbot.api.event import filter, AstrMessageEvent
@@ -18,7 +17,7 @@ from .core.card_signer import CardSigner
 
 @register("music_pro", "一只小白", "点歌插件Pro", "v1.3.0")
 class MusicPlugin(Star):
-          
+
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
         self.cfg = config
@@ -26,11 +25,39 @@ class MusicPlugin(Star):
     
         self.music = MusicAPI(base_url)
         self.signer = CardSigner()
-    
 
     async def terminate(self):
         await self.music.close()
         await self.signer.close()
+
+    @staticmethod
+    def _extract_keyword(message: str) -> str:
+        text = message.strip()
+        for prefix in ("/点歌", "点歌"):
+            if text.startswith(prefix):
+                return text[len(prefix):].strip()
+        return text
+
+    @staticmethod
+    def _is_aiocqhttp_event(event: AstrMessageEvent) -> bool:
+        try:
+            from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
+                AiocqhttpMessageEvent,
+            )
+        except ImportError:
+            return False
+        return isinstance(event, AiocqhttpMessageEvent)
+
+    async def _send_voice(self, event: AstrMessageEvent, song: dict, audio: str) -> bool:
+        try:
+            await event.send(event.chain_result([
+                Plain(f"{song['name']} - {song['artist']}"),
+                Record.fromURL(audio),
+            ]))
+            return True
+        except Exception as e:
+            logger.warning(f"语音发送失败，将回退为文本链接: {e}")
+            return False
 
     # ---------- 发送歌曲 ----------
     async def _send_song(self, event: AstrMessageEvent, song: dict):
@@ -48,10 +75,7 @@ class MusicPlugin(Star):
         cover = await self.music.get_cover(song["id"])
 
         # ===== 签名 → json 段发 Ark =====
-        from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
-            AiocqhttpMessageEvent,
-        )
-        if isinstance(event, AiocqhttpMessageEvent):
+        if self._is_aiocqhttp_event(event):
             try:
                 # 构造歌曲详情页跳转链接
                 song_url = f"https://music.163.com/song?id={song['id']}"
@@ -88,22 +112,27 @@ class MusicPlugin(Star):
                 logger.warning(f"Ark 卡片发送失败，回退语音: {e}")
 
         # ===== 兜底：语音 =====
+        if await self._send_voice(event, song, audio):
+            event.stop_event()
+            return
+
         try:
-            await event.send(event.chain_result([
-                Plain(f"{song['name']} - {song['artist']}"),
-                Record.fromURL(audio),
-            ]))
-            event.stop_event()
-        except Exception as e:
-            logger.error(f"语音也失败: {e}")
             await event.send(event.plain_result(f"{song['name']} - {song['artist']}\n{audio}"))
-            event.stop_event()
+        except Exception as e:
+            logger.error(f"文本链接发送失败: {e}")
+        event.stop_event()
 
     # ---------- /点歌 ----------
     @filter.command("点歌")
     async def on_search(self, event: AstrMessageEvent):
         ''' /点歌 名称'''
-        kw = event.message_str.replace("/点歌", "").strip()
+        if self.music.configuration_error:
+            yield event.plain_result(
+                f"点歌服务配置无效：{self.music.configuration_error}，请联系管理员"
+            )
+            return
+
+        kw = self._extract_keyword(event.message_str)
         if not kw:
             yield event.plain_result("请输入歌名，例如：/点歌 天下")
             return
@@ -121,9 +150,11 @@ class MusicPlugin(Star):
         async def waiter(controller: SessionController, event: AstrMessageEvent):
             txt = event.message_str.strip()
             if not txt.isdigit():
+                await event.send(event.plain_result("请回复歌曲前的数字序号"))
                 return
             idx = int(txt) - 1
             if idx < 0 or idx >= len(songs):
+                await event.send(event.plain_result(f"请输入 1 到 {len(songs)} 之间的数字"))
                 return
             
             controller.stop()
@@ -146,6 +177,9 @@ class MusicPlugin(Star):
         Args:
             song_name (str): 歌曲名称，可包含歌手名
         """
+        if self.music.configuration_error:
+            return f"点歌服务配置无效：{self.music.configuration_error}"
+
         songs = await self.music.search(song_name)
         if not songs:
             return f"没有找到与「{song_name}」相关的歌曲"
@@ -158,10 +192,7 @@ class MusicPlugin(Star):
         cover = await self.music.get_cover(song["id"])
         song_url = f"https://music.163.com/song?id={song['id']}"
 
-        from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
-            AiocqhttpMessageEvent,
-        )
-        if isinstance(event, AiocqhttpMessageEvent):
+        if self._is_aiocqhttp_event(event):
             try:
                 card = await self.signer.sign(
                     url=song_url,
@@ -192,5 +223,8 @@ class MusicPlugin(Star):
             except Exception as e:
                 logger.warning(f"LLM 点歌卡片失败: {e}")
 
-        # 兜底：返回文本信息
+        if await self._send_voice(event, song, audio):
+            return f"已为您播放《{song['name']}》- {song['artist']}"
+
+        # 最终兜底：返回文本信息
         return f"{song['name']} - {song['artist']}\n{audio}"

@@ -3,6 +3,8 @@ from astrbot.api import logger
 
 CZ_API = "https://api.czcn.xyz/api/qqyykp"
 OIAPI_URL = "https://oiapi.net/api/QQMusicJSONArk"
+OIAPI_TIMEOUT = aiohttp.ClientTimeout(total=8, connect=4)
+CZ_API_TIMEOUT = aiohttp.ClientTimeout(total=5, connect=3)
 
 
 class CardSigner:
@@ -17,7 +19,16 @@ class CardSigner:
             self._session = aiohttp.ClientSession()
         return self._session
 
-    async def sign(self, *, url: str, audio: str, title: str, desc: str, image: str, type_: str = "163") -> dict | None:
+    async def sign(
+        self,
+        *,
+        url: str,
+        audio: str,
+        title: str,
+        desc: str,
+        image: str,
+        type_: str = "163",
+    ) -> dict | None:
         """先尝试 OIAPI，失败则用 CZ-API"""
         # 1) OIAPI
         oi_result = await self._sign_oiapi(
@@ -52,10 +63,13 @@ class CardSigner:
         }
 
         try:
-            async with sess.get(OIAPI_URL, params=params, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-                data = await resp.json()
-        except Exception as e:
-            logger.warning(f"OIAPI 请求失败: {e}")
+            async with sess.get(OIAPI_URL, params=params, timeout=OIAPI_TIMEOUT) as resp:
+                if resp.status != 200:
+                    logger.warning(f"OIAPI 请求失败: HTTP {resp.status}")
+                    return None
+                data = await resp.json(content_type=None)
+        except (aiohttp.ClientError, TimeoutError, ValueError) as e:
+            logger.warning(f"OIAPI 请求失败: {type(e).__name__}: {e}")
             return None
 
         # OIAPI 返回结构: {"code": 1, "data": {...}}
@@ -64,7 +78,7 @@ class CardSigner:
             if isinstance(ark_data, dict) and ark_data.get("view") == "music":
                 return ark_data
 
-        logger.warning(f"OIAPI 返回异常: {data}")
+        logger.warning(f"OIAPI 返回异常: {str(data)[:300]}")
         return None
 
     async def _sign_cz(self, *, url: str, audio: str, title: str,
@@ -81,16 +95,19 @@ class CardSigner:
         }
 
         try:
-            async with sess.get(self.sign_api, params=params, timeout=aiohttp.ClientTimeout(total=5)) as resp:
-                data = await resp.json()
-        except Exception as e:
-            logger.warning(f"CZ 签名请求失败: {e}")
+            async with sess.get(self.sign_api, params=params, timeout=CZ_API_TIMEOUT) as resp:
+                if resp.status != 200:
+                    logger.warning(f"CZ 签名请求失败: HTTP {resp.status}")
+                    return None
+                data = await resp.json(content_type=None)
+        except (aiohttp.ClientError, TimeoutError, ValueError) as e:
+            logger.warning(f"CZ 签名请求失败: {type(e).__name__}: {e}")
             return None
 
         if isinstance(data, dict) and data.get("view") == "music":
             return data
 
-        logger.warning(f"CZ 签名返回异常: {data}")
+        logger.warning(f"CZ 签名返回异常: {str(data)[:300]}")
         return None
 
     async def close(self):

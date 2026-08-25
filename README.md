@@ -22,7 +22,19 @@ https://github.com/onexb/astrbot_plugin_music_pro 安装
 
 ## 配置
 
-无需额外配置，默认使用内置 Node.js API 服务，可在插件界面->插件设置->nodejs_base_url设置其他的API
+在插件界面 → 插件设置中配置 `nodejs_base_url`，指向兼容
+[NeteaseCloudMusicApi](https://www.npmjs.com/package/NeteaseCloudMusicApi) 的服务根地址。
+公网服务必须使用 HTTPS；本机服务可使用 `http://localhost:3000`。
+
+出于安全和可用性考虑，插件不再内置第三方公网 API 地址。
+
+## 开发验证
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m pytest
+python -m compileall main.py core
+```
 
 ## 贡献指南
 
