@@ -67,7 +67,7 @@ class MusicPlugin(Star):
                 return
             self._clear_pending_selection(key)
             await event.send(
-                event.plain_result("点歌已超时，请重新发送 /点歌 歌名")
+                event.plain_result("选歌时间到啦，请重新告诉亚托莉：/点歌 歌名")
             )
         except asyncio.CancelledError:
             pass
@@ -99,7 +99,7 @@ class MusicPlugin(Star):
     async def _send_voice(self, event: AstrMessageEvent, song: dict, audio: str) -> bool:
         try:
             await event.send(event.chain_result([
-                Plain(f"{song['name']} - {song['artist']}"),
+                Plain(f"亚托莉为你播放：{song['name']} - {song['artist']}"),
                 Record.fromURL(audio),
             ]))
             return True
@@ -107,59 +107,64 @@ class MusicPlugin(Star):
             logger.warning(f"语音发送失败，将回退为文本链接: {e}")
             return False
 
+    async def _send_card(
+        self,
+        event: AstrMessageEvent,
+        song: dict,
+        audio: str,
+        cover: str,
+    ) -> bool:
+        if not self._is_aiocqhttp_event(event):
+            return False
+
+        try:
+            card = await self.signer.sign(
+                url=f"https://music.163.com/song?id={song['id']}",
+                audio=audio,
+                title=song["name"],
+                desc=song["artist"],
+                image=cover,
+                type_="163",
+            )
+            if not card:
+                return False
+
+            payloads = {
+                "message": [
+                    {
+                        "type": "json",
+                        "data": {"data": json.dumps(card, ensure_ascii=False)},
+                    }
+                ]
+            }
+            if event.is_private_chat():
+                payloads["user_id"] = event.get_sender_id()
+                await event.bot.api.call_action("send_private_msg", **payloads)
+            else:
+                payloads["group_id"] = event.get_group_id()
+                await event.bot.api.call_action("send_group_msg", **payloads)
+            return True
+        except Exception as e:
+            logger.warning(f"Ark 卡片发送失败，继续尝试语音: {e}")
+            return False
+
     # ---------- 发送歌曲 ----------
     async def _send_song(self, event: AstrMessageEvent, song: dict):
-        """发送歌曲卡片或语音"""
+        """发送歌曲卡片和语音，失败时降级为文本链接。"""
         logger.info(f"正在获取《{song['name']}》的播放链接...")
 
         # 获取音频直链
         audio = await self.music.get_song_url(song["id"])
         if not audio:
-            await event.send(event.plain_result("该歌曲暂无可用音源"))
+            await event.send(event.plain_result("呜……亚托莉暂时找不到这首歌的音源"))
             event.stop_event()
             return
 
         # 通过 meting API 获取封面
         cover = await self.music.get_cover(song["id"])
 
-        # ===== 签名 → json 段发 Ark =====
-        if self._is_aiocqhttp_event(event):
-            try:
-                # 构造歌曲详情页跳转链接
-                song_url = f"https://music.163.com/song?id={song['id']}"
-                
-                card = await self.signer.sign(
-                    url=song_url,
-                    audio=audio,
-                    title=song["name"],
-                    desc=song["artist"],
-                    image=cover,
-                    type_="163",
-                )
-                
-                if card:
-                    payloads = {
-                        "message": [
-                            {
-                                "type": "json",
-                                "data": {
-                                    "data": json.dumps(card, ensure_ascii=False)
-                                },
-                            }
-                        ]
-                    }
-                    if event.is_private_chat():
-                        payloads["user_id"] = event.get_sender_id()
-                        await event.bot.api.call_action("send_private_msg", **payloads)
-                    else:
-                        payloads["group_id"] = event.get_group_id()
-                        await event.bot.api.call_action("send_group_msg", **payloads)
-                    event.stop_event()
-                    return
-            except Exception as e:
-                logger.warning(f"Ark 卡片发送失败，回退语音: {e}")
-
-        # ===== 兜底：语音 =====
+        # aiocqhttp 会先发送卡片，但无论卡片是否成功都继续发送语音。
+        await self._send_card(event, song, audio, cover)
         if await self._send_voice(event, song, audio):
             event.stop_event()
             return
@@ -181,7 +186,9 @@ class MusicPlugin(Star):
         idx = int(event.message_str.strip()) - 1
         if idx < 0 or idx >= len(songs):
             await event.send(
-                event.plain_result(f"请输入 1 到 {len(songs)} 之间的数字")
+                event.plain_result(
+                    f"这个序号不对哦，请回复 1 到 {len(songs)} 之间的数字"
+                )
             )
             event.stop_event()
             return
@@ -204,12 +211,12 @@ class MusicPlugin(Star):
 
         kw = self._extract_keyword(event.message_str)
         if not kw:
-            yield event.plain_result("请输入歌名，例如：/点歌 天下")
+            yield event.plain_result("请告诉亚托莉歌名，例如：/点歌 天下")
             return
 
         songs = await self.music.search(kw)
         if not songs:
-            yield event.plain_result(f"没有找到与「{kw}」相关的歌曲")
+            yield event.plain_result(f"亚托莉没有找到与「{kw}」相关的歌曲……")
             return
 
         songs = songs[:10]
@@ -231,49 +238,18 @@ class MusicPlugin(Star):
 
         songs = await self.music.search(song_name)
         if not songs:
-            return f"没有找到与「{song_name}」相关的歌曲"
+            return f"亚托莉没有找到与「{song_name}」相关的歌曲……"
 
         song = songs[0]
         audio = await self.music.get_song_url(song["id"])
         if not audio:
-            return f"歌曲《{song['name']}》暂无可用音源"
+            return f"呜……亚托莉暂时找不到《{song['name']}》的音源"
 
         cover = await self.music.get_cover(song["id"])
-        song_url = f"https://music.163.com/song?id={song['id']}"
-
-        if self._is_aiocqhttp_event(event):
-            try:
-                card = await self.signer.sign(
-                    url=song_url,
-                    audio=audio,
-                    title=song["name"],
-                    desc=song["artist"],
-                    image=cover,
-                    type_="163",
-                )
-                if card:
-                    payloads = {
-                        "message": [
-                            {
-                                "type": "json",
-                                "data": {
-                                    "data": json.dumps(card, ensure_ascii=False)
-                                },
-                            }
-                        ]
-                    }
-                    if event.is_private_chat():
-                        payloads["user_id"] = event.get_sender_id()
-                        await event.bot.api.call_action("send_private_msg", **payloads)
-                    else:
-                        payloads["group_id"] = event.get_group_id()
-                        await event.bot.api.call_action("send_group_msg", **payloads)
-                    return f"已为您播放《{song['name']}》- {song['artist']}"
-            except Exception as e:
-                logger.warning(f"LLM 点歌卡片失败: {e}")
+        await self._send_card(event, song, audio, cover)
 
         if await self._send_voice(event, song, audio):
-            return f"已为您播放《{song['name']}》- {song['artist']}"
+            return f"亚托莉已经为你播放《{song['name']}》- {song['artist']}啦！"
 
         # 最终兜底：返回文本信息
         return f"{song['name']} - {song['artist']}\n{audio}"

@@ -18,7 +18,7 @@ These commands install development dependencies, run the test suite, and catch s
 
 ## Coding Style & Naming Conventions
 
-Follow PEP 8 with four-space indentation and UTF-8 source files. Use `snake_case` for functions and variables, `PascalCase` for classes, and uppercase names for constants such as `OIAPI_URL`. Keep network operations asynchronous with `aiohttp`; reuse the lazily created session and close it from `terminate()`. Add type hints to public helpers and concise docstrings where behavior or fallback order is not obvious. Use AstrBot's `logger` instead of `print`, and preserve the card-to-voice-to-link fallback behavior.
+Follow PEP 8 with four-space indentation and UTF-8 source files. Use `snake_case` for functions and variables, `PascalCase` for classes, and uppercase names for constants such as `OIAPI_URL`. Keep network operations asynchronous with `aiohttp`; reuse the lazily created session and close it from `terminate()`. Add type hints to public helpers and concise docstrings where behavior or fallback order is not obvious. Use AstrBot's `logger` instead of `print`, and preserve card-plus-voice delivery with text-link fallback.
 
 ## Testing Guidelines
 

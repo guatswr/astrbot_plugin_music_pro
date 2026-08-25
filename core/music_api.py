@@ -124,29 +124,48 @@ class MusicAPI:
         return ""
 
     async def get_song_url(self, song_id: int) -> str:
-        """获取歌曲播放地址"""
-        url = self._api_url("song/url")
-        params = {"id": song_id, "br": 999000}
-        data = await self._get_json(url, params=params)
-        if not isinstance(data, dict) or data.get("code") != 200:
-            logger.error("音源接口返回无效数据")
-            return ""
+        """优先获取非试听的高音质播放地址，并兼容旧版接口。"""
+        requests = (
+            ("song/url/v1", {"id": song_id, "level": "exhigh"}),
+            ("song/url", {"id": song_id, "br": 999000}),
+        )
+        preview_url = ""
 
-        songs = data.get("data", [])
-        if not isinstance(songs, list) or not songs or not isinstance(songs[0], dict):
-            return ""
-        audio_url = songs[0].get("url", "") or ""
-        if not self._is_http_url(audio_url):
-            return ""
-        return audio_url
+        for path, params in requests:
+            data = await self._get_json(self._api_url(path), params=params)
+            if not isinstance(data, dict) or data.get("code") != 200:
+                continue
+            songs = data.get("data", [])
+            if (
+                not isinstance(songs, list)
+                or not songs
+                or not isinstance(songs[0], dict)
+            ):
+                continue
+
+            song = songs[0]
+            audio_url = song.get("url", "") or ""
+            if not self._is_http_url(audio_url):
+                continue
+            if not song.get("freeTrialInfo"):
+                return audio_url
+            if not preview_url:
+                preview_url = audio_url
+
+        if preview_url:
+            logger.warning("音乐服务仅返回试听音源，将使用可用的试听地址")
+            return preview_url
+
+        logger.error("音源接口未返回可用地址")
+        return ""
 
     @staticmethod
     def format_search_result(songs: list) -> str:
-        lines = ["Nodejs网易云点歌"]
+        lines = ["高性能的亚托莉为你找到了这些歌曲！"]
         for i, s in enumerate(songs, 1):
             lines.append(f"{i}. {s['name']} - {s['artist']}")
         lines.append("──────────────")
-        lines.append("回复数字选择歌曲")
+        lines.append("回复数字序号，亚托莉马上为你播放♪")
         return "\n".join(lines)
 
     async def close(self):

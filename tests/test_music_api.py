@@ -51,3 +51,37 @@ def test_song_url_rejects_non_http_values():
     })
 
     assert asyncio.run(client.get_song_url(1)) == ""
+
+
+def test_song_url_falls_back_when_new_api_returns_preview():
+    client = MusicAPI("https://music.example")
+    client._get_json = AsyncMock(side_effect=[
+        {
+            "code": 200,
+            "data": [{
+                "url": "https://music.example/preview.mp3",
+                "freeTrialInfo": {"start": 0, "end": 30},
+            }],
+        },
+        {
+            "code": 200,
+            "data": [{
+                "url": "https://music.example/full.mp3",
+                "freeTrialInfo": None,
+            }],
+        },
+    ])
+
+    result = asyncio.run(client.get_song_url(1))
+
+    assert result == "https://music.example/full.mp3"
+    assert client._get_json.await_count == 2
+
+
+def test_search_result_uses_atri_voice():
+    result = MusicAPI.format_search_result([
+        {"name": "Song", "artist": "Artist"},
+    ])
+
+    assert "高性能的亚托莉" in result
+    assert "亚托莉马上为你播放" in result

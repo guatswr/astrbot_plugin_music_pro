@@ -1,6 +1,7 @@
 import asyncio
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 
@@ -82,7 +83,37 @@ def test_out_of_range_reply_keeps_pending_selection():
 
         plugin._send_song.assert_not_awaited()
         assert key in plugin._pending_selections
-        assert event.sent == ["请输入 1 到 1 之间的数字"]
+        assert event.sent == ["这个序号不对哦，请回复 1 到 1 之间的数字"]
+        assert event.stopped
+
+    asyncio.run(scenario())
+
+
+def test_song_delivery_sends_card_and_voice():
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        plugin.music = SimpleNamespace(
+            get_song_url=AsyncMock(return_value="https://music.example/song.mp3"),
+            get_cover=AsyncMock(return_value="https://music.example/cover.jpg"),
+        )
+        plugin._send_card = AsyncMock(return_value=True)
+        plugin._send_voice = AsyncMock(return_value=True)
+        event = FakeEvent()
+        song = {"id": 1, "name": "Song", "artist": "Artist"}
+
+        await plugin._send_song(event, song)
+
+        plugin._send_card.assert_awaited_once_with(
+            event,
+            song,
+            "https://music.example/song.mp3",
+            "https://music.example/cover.jpg",
+        )
+        plugin._send_voice.assert_awaited_once_with(
+            event,
+            song,
+            "https://music.example/song.mp3",
+        )
         assert event.stopped
 
     asyncio.run(scenario())
