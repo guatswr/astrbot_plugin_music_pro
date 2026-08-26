@@ -62,9 +62,11 @@ def test_plugin_injects_configured_audio_quality():
     plugin = MusicPlugin(None, {
         "nodejs_base_url": "https://music.example",
         "audio_quality": "lossless",
+        "nodejs_cookie": "MUSIC_U=member-token; __csrf=csrf-token",
     })
 
     assert plugin.music.audio_quality == "lossless"
+    assert plugin.music.cookie == "MUSIC_U=member-token; __csrf=csrf-token"
 
 
 def test_selection_key_is_scoped_to_group_and_sender():

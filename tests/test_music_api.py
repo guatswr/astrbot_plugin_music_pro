@@ -1,5 +1,6 @@
 import asyncio
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 from core.music_api import MusicAPI
 
@@ -77,14 +78,92 @@ def test_song_url_falls_back_when_new_api_returns_preview():
     assert result == "https://music.example/full.mp3"
     assert client._get_json.await_count == 2
     calls = client._get_json.await_args_list
-    assert calls[0].kwargs["params"] == {"id": 1, "level": "standard"}
-    assert calls[1].kwargs["params"] == {"id": 1, "br": 128000}
+    assert calls[0].kwargs == {
+        "params": {"id": 1, "level": "standard"},
+        "use_auth": True,
+    }
+    assert calls[1].kwargs == {
+        "params": {"id": 1, "br": 128000},
+        "use_auth": True,
+    }
+
+
+def test_authenticated_api_request_sends_cookie_header():
+    class Response:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def json(self, content_type=None):
+            return {"code": 200}
+
+    async def scenario():
+        client = MusicAPI(
+            "https://music.example",
+            cookie="MUSIC_U=member-token; __csrf=csrf-token",
+        )
+        session = SimpleNamespace(get=Mock(return_value=Response()))
+        client._get_session = AsyncMock(return_value=session)
+
+        result = await client._get_json(
+            "https://music.example/song/url/v1",
+            params={"id": 1},
+            use_auth=True,
+        )
+
+        assert result == {"code": 200}
+        assert session.get.call_args.kwargs["headers"] == {
+            "Cookie": "MUSIC_U=member-token; __csrf=csrf-token",
+        }
+
+    asyncio.run(scenario())
+
+
+def test_external_request_does_not_receive_login_cookie():
+    class Response:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def json(self, content_type=None):
+            return []
+
+    async def scenario():
+        client = MusicAPI(
+            "https://music.example",
+            cookie="MUSIC_U=member-token",
+        )
+        session = SimpleNamespace(get=Mock(return_value=Response()))
+        client._get_session = AsyncMock(return_value=session)
+
+        await client._get_json("https://covers.example/song/1")
+
+        assert session.get.call_args.kwargs["headers"] is None
+
+    asyncio.run(scenario())
 
 
 def test_invalid_audio_quality_falls_back_to_exhigh():
     client = MusicAPI("https://music.example", audio_quality="unknown")
 
     assert client.audio_quality == "exhigh"
+
+
+def test_cookie_rejects_header_injection():
+    client = MusicAPI(
+        "https://music.example",
+        cookie="MUSIC_U=token\r\nX-Injected: value",
+    )
+
+    assert client.configuration_error == "nodejs_cookie 不能包含换行符"
 
 
 def test_search_result_uses_atri_voice():

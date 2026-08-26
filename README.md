@@ -31,6 +31,11 @@ https://github.com/onexb/astrbot_plugin_music_pro 安装
 
 出于可用性考虑，插件不再内置第三方公网 API 地址。
 
+会员歌曲需要在 `nodejs_cookie` 中填写已登录会员账号的完整 Cookie，例如
+`MUSIC_U=...; __csrf=...`。可从浏览器开发者工具中复制一次能够返回完整音源的
+`song/url/v1` 请求的 `Cookie` 请求头。Cookie 属于账号凭据，请勿分享、记录到日志
+或提交到仓库；失效后需要重新获取。
+
 `audio_quality` 用于选择播放音质，支持 `standard`、`higher`、`exhigh`、
 `lossless` 和 `hires`。默认 `exhigh`，兼顾音质、文件大小和 QQ 语音兼容性；
 无损或 Hi-Res 是否可用取决于账号权限与音乐 API 返回结果。

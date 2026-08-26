@@ -5,6 +5,13 @@
         "type": "string",
         "default": ""
     },
+    "nodejs_cookie": {
+        "description": "网易云登录 Cookie",
+        "hint": "可选。填写已登录会员账号请求中的完整 Cookie，用于解析会员歌曲；请勿分享或提交到仓库",
+        "type": "string",
+        "invisible": true,
+        "default": ""
+    },
     "audio_quality": {
         "description": "播放音质",
         "hint": "standard 标准；higher 较高；exhigh 极高且兼容性最佳；lossless 无损；hires Hi-Res。音质越高，语音加载通常越慢",

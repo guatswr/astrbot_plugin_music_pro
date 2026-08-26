@@ -18,8 +18,14 @@ AUDIO_QUALITY_BITRATES = {
 class MusicAPI:
     """网易云音乐 Nodejs API 封装"""
 
-    def __init__(self, base_url: str, audio_quality: str = DEFAULT_AUDIO_QUALITY):
+    def __init__(
+        self,
+        base_url: str,
+        audio_quality: str = DEFAULT_AUDIO_QUALITY,
+        cookie: str = "",
+    ):
         self.base_url = (base_url or "").strip().rstrip("/")
+        self.cookie = str(cookie or "").strip()
         normalized_quality = str(audio_quality or "").strip().lower()
         if normalized_quality not in AUDIO_QUALITY_BITRATES:
             logger.warning(
@@ -39,6 +45,8 @@ class MusicAPI:
             return "nodejs_base_url 格式无效"
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             return "nodejs_base_url 必须是有效的 HTTP(S) 地址"
+        if "\r" in self.cookie or "\n" in self.cookie:
+            return "nodejs_cookie 不能包含换行符"
         return ""
 
     def _api_url(self, path: str) -> str:
@@ -59,13 +67,25 @@ class MusicAPI:
             return False
         return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
 
-    async def _get_json(self, url: str, *, params: dict | None = None):
+    async def _get_json(
+        self,
+        url: str,
+        *,
+        params: dict | None = None,
+        use_auth: bool = False,
+    ):
         """Fetch JSON with bounded latency and basic response validation."""
         if not url:
             return None
         session = await self._get_session()
+        headers = {"Cookie": self.cookie} if use_auth and self.cookie else None
         try:
-            async with session.get(url, params=params, timeout=REQUEST_TIMEOUT) as resp:
+            async with session.get(
+                url,
+                params=params,
+                headers=headers,
+                timeout=REQUEST_TIMEOUT,
+            ) as resp:
                 if resp.status != 200:
                     logger.warning(f"API 请求失败: HTTP {resp.status} ({url})")
                     return None
@@ -82,7 +102,7 @@ class MusicAPI:
     async def search(self, keyword: str, limit: int = 10) -> list:
         url = self._api_url("search")
         params = {"keywords": keyword, "limit": limit}
-        data = await self._get_json(url, params=params)
+        data = await self._get_json(url, params=params, use_auth=True)
         if not isinstance(data, dict) or data.get("code") != 200:
             logger.error("搜索接口返回无效数据")
             return []
@@ -153,7 +173,11 @@ class MusicAPI:
         preview_url = ""
 
         for path, params in requests:
-            data = await self._get_json(self._api_url(path), params=params)
+            data = await self._get_json(
+                self._api_url(path),
+                params=params,
+                use_auth=True,
+            )
             if not isinstance(data, dict) or data.get("code") != 200:
                 continue
             songs = data.get("data", [])
@@ -174,7 +198,14 @@ class MusicAPI:
                 preview_url = audio_url
 
         if preview_url:
-            logger.warning("音乐服务仅返回试听音源，将使用可用的试听地址")
+            if self.cookie:
+                logger.warning(
+                    "音乐服务仅返回试听音源，请检查登录 Cookie 是否过期及账号权限"
+                )
+            else:
+                logger.warning(
+                    "音乐服务仅返回试听音源；会员歌曲需配置 nodejs_cookie"
+                )
             return preview_url
 
         logger.error("音源接口未返回可用地址")
