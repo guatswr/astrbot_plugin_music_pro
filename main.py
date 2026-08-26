@@ -398,6 +398,37 @@ class MusicPlugin(Star):
             logger.warning(f"直链歌曲文件发送失败: {e}")
             return False
 
+    async def _send_aiocqhttp_download_file(
+        self,
+        event: AstrMessageEvent,
+        filename: str,
+        audio_url: str,
+    ) -> bool:
+        """让 NapCat 自行拉取音频，避免跨容器传递本地路径。"""
+        try:
+            response = await event.bot.api.call_action(
+                "upload_group_file",
+                group_id=event.get_group_id(),
+                file=audio_url,
+                name=filename,
+            )
+            self._ensure_onebot_success(response, "upload_group_file")
+            return True
+        except Exception as e:
+            logger.warning(f"NapCat 直链群文件上传失败，将尝试文件消息: {e}")
+        try:
+            await self._send_aiocqhttp_message(
+                event,
+                [{
+                    "type": "file",
+                    "data": {"file": audio_url, "name": filename},
+                }],
+            )
+            return True
+        except Exception as e:
+            logger.warning(f"NapCat 直链文件消息发送失败: {e}")
+            return False
+
     async def _send_download(
         self,
         event: AstrMessageEvent,
@@ -433,16 +464,23 @@ class MusicPlugin(Star):
         )
         file_sent = False
         try:
-            with tempfile.TemporaryDirectory(prefix="music_pro_") as temp_dir:
-                file_path = Path(temp_dir) / filename
-                downloaded = await self.music.download_audio(audio, file_path)
-                if downloaded:
-                    file_sent = await self._send_download_file(
-                        event,
-                        file_path,
-                        filename,
-                        audio,
-                    )
+            if self._is_aiocqhttp_event(event):
+                file_sent = await self._send_aiocqhttp_download_file(
+                    event,
+                    filename,
+                    audio,
+                )
+            else:
+                with tempfile.TemporaryDirectory(prefix="music_pro_") as temp_dir:
+                    file_path = Path(temp_dir) / filename
+                    downloaded = await self.music.download_audio(audio, file_path)
+                    if downloaded:
+                        file_sent = await self._send_download_file(
+                            event,
+                            file_path,
+                            filename,
+                            audio,
+                        )
         finally:
             if loading_message_id is not None:
                 await self._recall_messages(event, loading_message_id)

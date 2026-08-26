@@ -354,6 +354,63 @@ def test_download_flow_sends_card_file_and_recalls_messages():
     asyncio.run(scenario())
 
 
+def test_aiocq_download_delegates_remote_url_to_napcat():
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        audio_url = "https://music.example/audio/track.flac?token=secret"
+        plugin.music = SimpleNamespace(
+            download_quality="lossless",
+            get_song_url=AsyncMock(return_value=audio_url),
+            get_cover=AsyncMock(return_value="https://music.example/cover.jpg"),
+            download_audio=AsyncMock(return_value=True),
+        )
+        plugin._is_aiocqhttp_event = lambda event: True
+        plugin._send_card = AsyncMock(return_value=True)
+        plugin._recall_messages = AsyncMock()
+        plugin._send_download_loading_notice = AsyncMock(return_value=303)
+        plugin._send_aiocqhttp_download_file = AsyncMock(return_value=True)
+        event = FakeEvent()
+        song = {"id": 1, "name": "Song", "artist": "Artist"}
+
+        await plugin._send_download(event, song)
+
+        plugin._send_aiocqhttp_download_file.assert_awaited_once_with(
+            event,
+            "Song-Artist.flac",
+            audio_url,
+        )
+        plugin.music.download_audio.assert_not_awaited()
+        plugin._recall_messages.assert_awaited_with(event, 303)
+        assert event.stopped
+
+    asyncio.run(scenario())
+
+
+def test_napcat_group_upload_uses_url_instead_of_astrbot_path():
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        event = FakeEvent()
+        call_action = AsyncMock(return_value={"status": "ok", "retcode": 0})
+        event.bot = SimpleNamespace(api=SimpleNamespace(call_action=call_action))
+        audio_url = "https://music.example/audio/track.flac?token=secret"
+
+        result = await plugin._send_aiocqhttp_download_file(
+            event,
+            "Song-Artist.flac",
+            audio_url,
+        )
+
+        assert result is True
+        call_action.assert_awaited_once_with(
+            "upload_group_file",
+            group_id="group",
+            file=audio_url,
+            name="Song-Artist.flac",
+        )
+
+    asyncio.run(scenario())
+
+
 def test_download_command_uses_download_selection_mode():
     async def scenario():
         plugin = object.__new__(MusicPlugin)
