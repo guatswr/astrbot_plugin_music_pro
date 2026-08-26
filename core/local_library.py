@@ -1,3 +1,4 @@
+import hashlib
 import sqlite3
 import uuid
 from pathlib import Path
@@ -23,10 +24,14 @@ class LocalMusicLibrary:
         self.root = Path(plugin_data_dir).resolve() / "music_library"
         self.audio_dir = self.root / "audio"
         self.staging_dir = self.root / "staging"
+        self.voice_cache_dir = self.root / "voice_cache"
         self.database_path = self.root / "library.db"
         self.audio_dir.mkdir(parents=True, exist_ok=True)
         self.staging_dir.mkdir(parents=True, exist_ok=True)
+        self.voice_cache_dir.mkdir(parents=True, exist_ok=True)
         for stale_file in self.staging_dir.glob("*.part"):
+            stale_file.unlink(missing_ok=True)
+        for stale_file in self.voice_cache_dir.glob("*.part"):
             stale_file.unlink(missing_ok=True)
         self._initialize_database()
 
@@ -60,6 +65,11 @@ class LocalMusicLibrary:
         if extension not in ALLOWED_AUDIO_EXTENSIONS:
             raise ValueError("unsupported audio extension")
         return self.staging_dir / f"{uuid.uuid4().hex}{extension}.part"
+
+    def get_voice_cache_path(self, song_id: str) -> Path:
+        normalized_id = str(song_id).removeprefix("local:")
+        cache_key = hashlib.sha256(normalized_id.encode("utf-8")).hexdigest()
+        return self.voice_cache_dir / f"{cache_key}.mp3"
 
     def add_song(
         self,

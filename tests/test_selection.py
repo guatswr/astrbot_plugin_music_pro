@@ -2,7 +2,7 @@ import asyncio
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -122,6 +122,43 @@ def test_numeric_reply_sends_selected_song_and_clears_pending():
     asyncio.run(scenario())
 
 
+def test_local_selection_returns_while_song_sends_in_background():
+    async def scenario():
+        plugin = make_plugin()
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_send(*args, **kwargs):
+            started.set()
+            await release.wait()
+
+        plugin._send_song = AsyncMock(side_effect=slow_send)
+        event = FakeEvent(message="1")
+        song = {
+            "id": "local:1",
+            "name": "Song",
+            "artist": "Artist",
+            "source": "library",
+        }
+        key = plugin._selection_key(event)
+        plugin._pending_selections[key] = PendingSelection(
+            songs=[song],
+            prompt_message_id=101,
+        )
+
+        await asyncio.wait_for(plugin.on_selection(event), timeout=0.1)
+        await asyncio.wait_for(started.wait(), timeout=0.1)
+
+        tasks = list(plugin._background_tasks)
+        assert len(tasks) == 1
+        assert not tasks[0].done()
+        assert key not in plugin._pending_selections
+        release.set()
+        await asyncio.gather(*tasks)
+
+    asyncio.run(scenario())
+
+
 def test_out_of_range_reply_keeps_pending_selection():
     async def scenario():
         plugin = make_plugin()
@@ -228,6 +265,63 @@ def test_aiocqhttp_voice_uses_direct_url():
             "data": {"file": "https://music.example/song.mp3"},
         }
         assert event.sent == []
+
+    asyncio.run(scenario())
+
+
+def test_local_voice_uses_compact_base64_without_astrbot_wav_conversion(tmp_path):
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        plugin._send_aiocqhttp_message = AsyncMock(return_value=303)
+        audio = tmp_path / "song.mp3"
+        audio.write_bytes(b"compact-audio")
+        song = {
+            "id": "local:1",
+            "name": "Song",
+            "artist": "Artist",
+        }
+
+        await plugin._send_local_voice_aiocqhttp(event, song, str(audio))
+
+        message = plugin._send_aiocqhttp_message.await_args.args[1]
+        assert message[1]["data"]["file"] == "base64://Y29tcGFjdC1hdWRpbw=="
+
+    event = FakeEvent()
+    asyncio.run(scenario())
+
+
+def test_library_voice_cache_is_generated_once(tmp_path):
+    class FakeProcess:
+        returncode = 0
+
+        def __init__(self, output_path):
+            self.output_path = Path(output_path)
+
+        async def communicate(self):
+            self.output_path.write_bytes(b"cached-mp3")
+            return b"", b""
+
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        plugin.library = LocalMusicLibrary(tmp_path)
+        plugin._library_voice_locks = {}
+        source = tmp_path / "song.flac"
+        source.write_bytes(b"lossless-audio")
+        song = {"id": "local:1", "name": "Song", "artist": "Artist"}
+
+        async def create_process(*args, **kwargs):
+            return FakeProcess(args[-1])
+
+        with patch(
+            "asyncio.create_subprocess_exec",
+            side_effect=create_process,
+        ) as create_subprocess:
+            first = await plugin._prepare_library_voice(song, str(source))
+            second = await plugin._prepare_library_voice(song, str(source))
+
+        assert first == second
+        assert Path(first).read_bytes() == b"cached-mp3"
+        assert create_subprocess.call_count == 1
 
     asyncio.run(scenario())
 

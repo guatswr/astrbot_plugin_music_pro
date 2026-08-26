@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import re
 import tempfile
@@ -36,6 +37,9 @@ QUALITY_DISPLAY_NAMES = {
 MAX_LIBRARY_FILE_SIZE = 50 * 1024 * 1024
 LIBRARY_METADATA_TIMEOUT = 120
 LIBRARY_FILE_TIMEOUT = 300
+LIBRARY_VOICE_TRANSCODE_TIMEOUT = 180
+DIRECT_MP3_SIZE_LIMIT = 12 * 1024 * 1024
+LIBRARY_SEND_CONCURRENCY = 2
 
 
 @dataclass
@@ -54,7 +58,7 @@ class LibraryUploadSession:
     message_ids: list[Any] = field(default_factory=list)
 
 
-@register("music_pro", "一只小白", "点歌插件Pro", "v1.5.0")
+@register("music_pro", "一只小白", "点歌插件Pro", "v1.6.1")
 class MusicPlugin(Star):
 
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -78,6 +82,11 @@ class MusicPlugin(Star):
         self._pending_selections: dict[str, PendingSelection] = {}
         self._selection_timeouts: dict[str, asyncio.Task] = {}
         self._library_uploads: dict[str, LibraryUploadSession] = {}
+        self._background_tasks: set[asyncio.Task] = set()
+        self._library_voice_locks: dict[str, asyncio.Lock] = {}
+        self._library_send_semaphore = asyncio.Semaphore(
+            LIBRARY_SEND_CONCURRENCY
+        )
 
     async def terminate(self):
         timeout_tasks = list(self._selection_timeouts.values())
@@ -90,11 +99,44 @@ class MusicPlugin(Star):
             task.cancel()
         if timeout_tasks:
             await asyncio.gather(*timeout_tasks, return_exceptions=True)
+        background_tasks = list(self._background_tasks)
+        for task in background_tasks:
+            task.cancel()
+        if background_tasks:
+            await asyncio.gather(*background_tasks, return_exceptions=True)
         self._pending_selections.clear()
         self._selection_timeouts.clear()
         self._library_uploads.clear()
+        self._background_tasks.clear()
+        self._library_voice_locks.clear()
         await self.music.close()
         await self.signer.close()
+
+    def _start_background_task(
+        self,
+        coroutine,
+        description: str,
+    ) -> asyncio.Task:
+        tasks = getattr(self, "_background_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._background_tasks = tasks
+        task = asyncio.create_task(coroutine)
+        tasks.add(task)
+
+        def finish(completed: asyncio.Task) -> None:
+            tasks.discard(completed)
+            if completed.cancelled():
+                return
+            try:
+                error = completed.exception()
+            except asyncio.CancelledError:
+                return
+            if error:
+                logger.error(f"{description}失败: {error}")
+
+        task.add_done_callback(finish)
+        return task
 
     @staticmethod
     def _extract_keyword(
@@ -431,6 +473,116 @@ class MusicPlugin(Star):
         if message_id is not None:
             session.message_ids.append(message_id)
 
+    @staticmethod
+    def _encode_file_base64(path: str | Path) -> str:
+        with Path(path).open("rb") as audio_file:
+            return base64.b64encode(audio_file.read()).decode("ascii")
+
+    async def _prepare_library_voice(self, song: dict, audio: str) -> str:
+        """Create and reuse a compact MP3 rendition for QQ voice delivery."""
+        source = Path(audio).resolve(strict=True)
+        if (
+            source.suffix.lower() == ".mp3"
+            and source.stat().st_size <= DIRECT_MP3_SIZE_LIMIT
+        ):
+            return str(source)
+
+        cache_path = self.library.get_voice_cache_path(song["id"])
+        if cache_path.is_file() and cache_path.stat().st_size > 0:
+            return str(cache_path)
+
+        locks = getattr(self, "_library_voice_locks", None)
+        if locks is None:
+            locks = {}
+            self._library_voice_locks = locks
+        lock = locks.setdefault(str(song["id"]), asyncio.Lock())
+        async with lock:
+            if cache_path.is_file() and cache_path.stat().st_size > 0:
+                return str(cache_path)
+
+            temporary_path = cache_path.with_suffix(".mp3.part")
+            temporary_path.unlink(missing_ok=True)
+            process = None
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    str(source),
+                    "-vn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "24000",
+                    "-b:a",
+                    "64k",
+                    "-f",
+                    "mp3",
+                    str(temporary_path),
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                _, stderr = await asyncio.wait_for(
+                    process.communicate(),
+                    timeout=LIBRARY_VOICE_TRANSCODE_TIMEOUT,
+                )
+                if process.returncode != 0:
+                    detail = stderr.decode("utf-8", errors="replace")[-500:]
+                    raise RuntimeError(
+                        f"ffmpeg exited with {process.returncode}: {detail}"
+                    )
+                if not temporary_path.is_file() or temporary_path.stat().st_size <= 0:
+                    raise RuntimeError("ffmpeg did not create a voice cache file")
+                temporary_path.replace(cache_path)
+                return str(cache_path)
+            except asyncio.CancelledError:
+                if process and process.returncode is None:
+                    process.kill()
+                    await process.communicate()
+                raise
+            except asyncio.TimeoutError:
+                if process and process.returncode is None:
+                    process.kill()
+                    await process.communicate()
+                logger.warning(
+                    f"曲库语音转码超过 {LIBRARY_VOICE_TRANSCODE_TIMEOUT} 秒，"
+                    "将使用原文件"
+                )
+            except Exception as e:
+                logger.warning(f"曲库语音缓存生成失败，将使用原文件: {e}")
+            finally:
+                temporary_path.unlink(missing_ok=True)
+            return str(source)
+
+    async def _send_local_voice_aiocqhttp(
+        self,
+        event: AstrMessageEvent,
+        song: dict,
+        audio: str,
+    ) -> None:
+        prepared_audio = await self._prepare_library_voice(song, audio)
+        encoded_audio = await asyncio.to_thread(
+            self._encode_file_base64,
+            prepared_audio,
+        )
+        await self._send_aiocqhttp_message(
+            event,
+            [
+                {
+                    "type": "text",
+                    "data": {
+                        "text": (
+                            f"亚托莉为你播放：{song['name']} - {song['artist']}"
+                        )
+                    },
+                },
+                {
+                    "type": "record",
+                    "data": {"file": f"base64://{encoded_audio}"},
+                },
+            ],
+        )
+
     async def _send_voice(self, event: AstrMessageEvent, song: dict, audio: str) -> bool:
         title = f"亚托莉为你播放：{song['name']} - {song['artist']}"
         is_remote_audio = MusicAPI._is_http_url(audio)
@@ -448,6 +600,14 @@ class MusicPlugin(Star):
                 return True
             except Exception as e:
                 logger.warning(f"语音直链发送失败，将尝试 Base64 兼容路径: {e}")
+
+        if self._is_aiocqhttp_event(event) and not is_remote_audio:
+            try:
+                await self._send_local_voice_aiocqhttp(event, song, audio)
+                return True
+            except Exception as e:
+                logger.warning(f"曲库语音发送失败: {e}")
+                return False
 
         try:
             record = (
@@ -588,13 +748,20 @@ class MusicPlugin(Star):
             event,
             stored_song,
         )
-        voice_sent = await self._send_voice(
-            event,
-            stored_song,
-            stored_song["path"],
-        )
-        if loading_message_id is not None:
-            await self._recall_messages(event, loading_message_id)
+        semaphore = getattr(self, "_library_send_semaphore", None)
+        if semaphore is None:
+            semaphore = asyncio.Semaphore(LIBRARY_SEND_CONCURRENCY)
+            self._library_send_semaphore = semaphore
+        try:
+            async with semaphore:
+                voice_sent = await self._send_voice(
+                    event,
+                    stored_song,
+                    stored_song["path"],
+                )
+        finally:
+            if loading_message_id is not None:
+                await self._recall_messages(event, loading_message_id)
         if not voice_sent:
             await event.send(
                 event.plain_result("曲库音频发送失败了，请联系管理员检查文件格式")
@@ -957,6 +1124,11 @@ class MusicPlugin(Star):
                 *completed.message_ids,
                 input_message_id,
             )
+        if song.get("path") and self._is_aiocqhttp_event(event):
+            self._start_background_task(
+                self._prepare_library_voice(song, song["path"]),
+                f"预生成《{song['name']}》语音缓存",
+            )
         size_mb = song["size_bytes"] / 1024 / 1024
         await self._send_trackable_text(
             event,
@@ -1026,11 +1198,22 @@ class MusicPlugin(Star):
             )
         else:
             logger.info(f"收到选歌序号 {idx + 1}，开始发送歌曲")
-            await self._send_song(
-                event,
-                pending.songs[idx],
-                cleanup_message_ids=cleanup_message_ids,
-            )
+            selected_song = pending.songs[idx]
+            if selected_song.get("source") == "library":
+                self._start_background_task(
+                    self._send_song(
+                        event,
+                        selected_song,
+                        cleanup_message_ids=cleanup_message_ids,
+                    ),
+                    f"发送曲库歌曲《{selected_song['name']}》",
+                )
+            else:
+                await self._send_song(
+                    event,
+                    selected_song,
+                    cleanup_message_ids=cleanup_message_ids,
+                )
 
     # ---------- /点歌 ----------
     @filter.command("点歌")
