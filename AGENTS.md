@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-`main.py` is the AstrBot plugin entry point. It registers `MusicPlugin`, handles the `/点歌` command and LLM tool, manages user selection, and chooses between Ark-card and voice-message delivery. Keep reusable integrations in `core/`: `music_api.py` wraps the NetEase Cloud Music API, while `card_signer.py` handles OIAPI signing with CZ-API fallback. `_conf_schema.json` defines settings exposed by AstrBot; keep its defaults consistent with `README.md`. Release metadata lives in `metadata.yaml`, and user-facing changes belong in `CHANGELOG.md`.
+`main.py` is the AstrBot plugin entry point. It registers `MusicPlugin`, handles commands and guided sessions, manages user selection, and chooses between card, voice, and file delivery. Keep reusable integrations in `core/`: `music_api.py` wraps the NetEase API, `card_signer.py` signs cards, and `local_library.py` owns the SQLite-backed uploaded library. `_conf_schema.json` defines settings exposed by AstrBot; keep its defaults consistent with `README.md`. Release metadata lives in `metadata.yaml`, and user-facing changes belong in `CHANGELOG.md`.
 
 ## Build, Test, and Development Commands
 
@@ -22,7 +22,7 @@ Follow PEP 8 with four-space indentation and UTF-8 source files. Use `snake_case
 
 ## Testing Guidelines
 
-Tests use `pytest` and live in `tests/`; name files `test_*.py`. Mock HTTP responses and AstrBot event objects so tests do not depend on public services. There is no coverage threshold, but changes should cover malformed API data and fallback behavior. Also manually verify search, numeric selection, timeout handling, card signing, and session cleanup.
+Tests use `pytest` and live in `tests/`; name files `test_*.py`. Mock HTTP responses and AstrBot event objects so tests do not depend on public services. There is no coverage threshold, but changes should cover malformed API data and fallback behavior. Also manually verify search, numeric selection, upload limits, timeout handling, card signing, and session cleanup.
 
 ## Commit & Pull Request Guidelines
 

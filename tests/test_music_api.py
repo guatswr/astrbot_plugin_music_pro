@@ -2,7 +2,9 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-from core.music_api import MusicAPI
+import pytest
+
+from core.music_api import DownloadTooLargeError, MusicAPI
 
 
 def test_api_url_accepts_http_and_https():
@@ -228,6 +230,16 @@ def test_download_search_result_uses_download_action():
     assert "亚托莉马上为你下载" in result
 
 
+def test_search_result_marks_local_library_song():
+    result = MusicAPI.format_search_result([{
+        "name": "Song",
+        "artist": "Artist",
+        "source": "library",
+    }])
+
+    assert "[曲库] Song - Artist" in result
+
+
 def test_download_audio_streams_response_to_file(tmp_path):
     class Content:
         async def iter_chunked(self, size):
@@ -258,5 +270,35 @@ def test_download_audio_streams_response_to_file(tmp_path):
         assert result is True
         assert target.read_bytes() == b"first-second"
         assert session.get.call_args.kwargs["timeout"].total == 300
+
+    asyncio.run(scenario())
+
+
+def test_download_audio_rejects_declared_oversized_file(tmp_path):
+    class Response:
+        status = 200
+        headers = {"Content-Length": str(51 * 1024 * 1024)}
+        content = SimpleNamespace()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+    async def scenario():
+        client = MusicAPI("https://music.example")
+        session = SimpleNamespace(get=Mock(return_value=Response()))
+        client._get_session = AsyncMock(return_value=session)
+        target = tmp_path / "too-large.flac"
+
+        with pytest.raises(DownloadTooLargeError):
+            await client.download_audio(
+                "https://music.example/full.flac",
+                target,
+                max_bytes=50 * 1024 * 1024,
+            )
+
+        assert not target.exists()
 
     asyncio.run(scenario())

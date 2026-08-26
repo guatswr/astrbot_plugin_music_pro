@@ -18,6 +18,10 @@ AUDIO_QUALITY_BITRATES = {
 }
 
 
+class DownloadTooLargeError(Exception):
+    """Raised when a streamed download exceeds its configured byte limit."""
+
+
 class MusicAPI:
     """网易云音乐 Nodejs API 封装"""
 
@@ -237,7 +241,12 @@ class MusicAPI:
         logger.error("音源接口未返回可用地址")
         return ""
 
-    async def download_audio(self, audio_url: str, target_path: str | Path) -> bool:
+    async def download_audio(
+        self,
+        audio_url: str,
+        target_path: str | Path,
+        max_bytes: int | None = None,
+    ) -> bool:
         """Stream an audio URL to disk without buffering the whole song."""
         if not self._is_http_url(audio_url):
             logger.error("拒绝下载无效的音频地址")
@@ -251,11 +260,20 @@ class MusicAPI:
                 if resp.status not in {200, 206}:
                     logger.warning(f"音频下载失败: HTTP {resp.status}")
                     return False
+                content_length = getattr(resp, "headers", {}).get("Content-Length")
+                if (
+                    max_bytes is not None
+                    and content_length
+                    and int(content_length) > max_bytes
+                ):
+                    raise DownloadTooLargeError
                 written = 0
                 with target.open("wb") as file_obj:
                     async for chunk in resp.content.iter_chunked(256 * 1024):
                         if not chunk:
                             continue
+                        if max_bytes is not None and written + len(chunk) > max_bytes:
+                            raise DownloadTooLargeError
                         file_obj.write(chunk)
                         written += len(chunk)
                 if written == 0:
@@ -263,6 +281,9 @@ class MusicAPI:
                     target.unlink(missing_ok=True)
                     return False
                 return True
+        except DownloadTooLargeError:
+            target.unlink(missing_ok=True)
+            raise
         except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as e:
             logger.warning(f"音频下载异常: {type(e).__name__}: {e}")
             target.unlink(missing_ok=True)
@@ -273,7 +294,8 @@ class MusicAPI:
         action = "下载" if operation == "download" else "播放"
         lines = ["高性能的亚托莉为你找到了这些歌曲！"]
         for i, s in enumerate(songs, 1):
-            lines.append(f"{i}. {s['name']} - {s['artist']}")
+            source = "[曲库] " if s.get("source") == "library" else ""
+            lines.append(f"{i}. {source}{s['name']} - {s['artist']}")
         lines.append("──────────────")
         lines.append(f"回复数字序号，亚托莉马上为你{action}♪")
         return "\n".join(lines)

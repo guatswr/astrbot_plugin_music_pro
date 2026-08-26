@@ -1,5 +1,7 @@
 import sys
+import tempfile
 import types
+from pathlib import Path
 
 
 try:
@@ -15,8 +17,12 @@ except ModuleNotFoundError:
             return lambda func: func
 
         command = _decorator
+        event_message_type = _decorator
         llm_tool = _decorator
         regex = _decorator
+
+    class EventMessageType:
+        ALL = object()
 
     class Star:
         def __init__(self, context=None):
@@ -31,11 +37,25 @@ except ModuleNotFoundError:
         def fromURL(cls, url):
             return cls()
 
+        @classmethod
+        def fromFileSystem(cls, path):
+            return cls()
+
     class File:
         def __init__(self, name, file="", url=""):
             self.name = name
             self.file = file
             self.url = url
+
+        async def get_file(self, allow_return_url=False):
+            return self.url or self.file
+
+    class StarTools:
+        data_dir = Path(tempfile.mkdtemp(prefix="music_pro_tests_"))
+
+        @classmethod
+        def get_data_dir(cls, plugin_name=None):
+            return cls.data_dir
 
     def register(*args, **kwargs):
         return lambda cls: cls
@@ -62,9 +82,11 @@ except ModuleNotFoundError:
 
     modules["astrbot.api"].logger = Logger()
     modules["astrbot.api.event"].filter = Decorators()
+    modules["astrbot.api.event"].filter.EventMessageType = EventMessageType
     modules["astrbot.api.event"].AstrMessageEvent = object
     modules["astrbot.api.star"].Context = object
     modules["astrbot.api.star"].Star = Star
+    modules["astrbot.api.star"].StarTools = StarTools
     modules["astrbot.api.star"].register = register
     modules["astrbot.api.message_components"].Plain = Plain
     modules["astrbot.api.message_components"].File = File

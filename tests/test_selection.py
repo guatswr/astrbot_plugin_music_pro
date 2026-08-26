@@ -7,7 +7,14 @@ from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from astrbot_plugin_music_pro.main import MusicPlugin, PendingSelection
+from astrbot.api.message_components import File
+from astrbot_plugin_music_pro.main import (
+    MAX_LIBRARY_FILE_SIZE,
+    LibraryUploadSession,
+    MusicPlugin,
+    PendingSelection,
+)
+from astrbot_plugin_music_pro.core.local_library import LocalMusicLibrary
 
 
 class FakeEvent:
@@ -17,11 +24,17 @@ class FakeEvent:
         sender="user",
         group="group",
         message_id=202,
+        messages=None,
+        raw_message=None,
     ):
         self.message_str = message
         self.sender = sender
         self.group = group
-        self.message_obj = SimpleNamespace(message_id=message_id)
+        self.message_obj = SimpleNamespace(
+            message_id=message_id,
+            message=messages or [],
+            raw_message=raw_message,
+        )
         self.sent = []
         self.stopped = False
 
@@ -42,6 +55,9 @@ class FakeEvent:
 
     def is_private_chat(self):
         return not self.group
+
+    def get_messages(self):
+        return self.message_obj.message
 
     async def send(self, result):
         self.sent.append(result)
@@ -275,6 +291,7 @@ def test_search_list_message_id_is_stored_for_recall():
             search=AsyncMock(return_value=songs),
             format_search_result=lambda value, operation: "search results",
         )
+        plugin.library = SimpleNamespace(search=lambda keyword, limit: [])
         plugin._is_aiocqhttp_event = lambda event: True
         plugin._send_aiocqhttp_message = AsyncMock(return_value=101)
         plugin._set_pending_selection = AsyncMock()
@@ -438,5 +455,211 @@ def test_download_command_rejects_private_chat():
         yielded = [result async for result in plugin.on_download_search(event)]
 
         assert yielded == ["歌曲文件下载目前只支持群聊哦"]
+
+    asyncio.run(scenario())
+
+
+def test_library_upload_metadata_advances_to_file_stage():
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        plugin._library_uploads = {}
+        event = FakeEvent(message="Grand Blue-湘南乃風")
+        key = plugin._selection_key(event)
+        plugin._library_uploads[key] = LibraryUploadSession()
+
+        await plugin.on_library_upload_input(event)
+
+        session = plugin._library_uploads[key]
+        assert session.stage == "file"
+        assert session.name == "Grand Blue"
+        assert session.artist == "湘南乃風"
+        assert "现在请上传一个音频文件" in event.sent[0]
+        assert event.stopped
+        plugin._clear_library_upload(key)
+
+    asyncio.run(scenario())
+
+
+def test_library_upload_metadata_recalls_previous_step_messages():
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        plugin._library_uploads = {}
+        plugin._recall_messages = AsyncMock()
+        plugin._send_trackable_text = AsyncMock(return_value=303)
+        event = FakeEvent(
+            message="Grand Blue-湘南乃風",
+            message_id=202,
+        )
+        key = plugin._selection_key(event)
+        plugin._library_uploads[key] = LibraryUploadSession(
+            message_ids=[101],
+        )
+
+        await plugin.on_library_upload_input(event)
+
+        session = plugin._library_uploads[key]
+        plugin._recall_messages.assert_awaited_once_with(event, 101, 202)
+        assert session.message_ids == [303]
+        plugin._send_trackable_text.assert_awaited_once()
+        plugin._clear_library_upload(key)
+
+    asyncio.run(scenario())
+
+
+def test_library_upload_rejects_declared_file_over_50_mb():
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        plugin._library_uploads = {}
+        plugin._store_library_file = AsyncMock()
+        component = File(name="large.flac", file="large.flac")
+        component.size = MAX_LIBRARY_FILE_SIZE + 1
+        event = FakeEvent(message="", messages=[component])
+        key = plugin._selection_key(event)
+        plugin._library_uploads[key] = LibraryUploadSession(
+            stage="file",
+            name="Song",
+            artist="Artist",
+        )
+
+        await plugin.on_library_upload_input(event)
+
+        plugin._store_library_file.assert_not_awaited()
+        assert "超过 50 MB" in event.sent[0]
+        assert key in plugin._library_uploads
+        plugin._clear_library_upload(key)
+
+    asyncio.run(scenario())
+
+
+def test_library_upload_success_recalls_file_prompt_and_upload():
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        plugin._library_uploads = {}
+        plugin._recall_messages = AsyncMock()
+        plugin._send_trackable_text = AsyncMock(return_value=303)
+        plugin._store_library_file = AsyncMock(return_value={
+            "name": "Song",
+            "artist": "Artist",
+            "size_bytes": 1024,
+        })
+        component = File(name="song.flac", file="song.flac")
+        event = FakeEvent(
+            message="",
+            message_id=202,
+            messages=[component],
+        )
+        key = plugin._selection_key(event)
+        plugin._library_uploads[key] = LibraryUploadSession(
+            stage="file",
+            name="Song",
+            artist="Artist",
+            message_ids=[101],
+        )
+
+        await plugin.on_library_upload_input(event)
+
+        assert key not in plugin._library_uploads
+        plugin._recall_messages.assert_awaited_once_with(event, 101, 202)
+        assert "曲库上传完成" in plugin._send_trackable_text.await_args.args[1]
+
+    asyncio.run(scenario())
+
+
+def test_store_library_file_persists_local_audio(tmp_path):
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        plugin.library = LocalMusicLibrary(tmp_path)
+        plugin.music = SimpleNamespace()
+        source = tmp_path / "upload.flac"
+        source.write_bytes(b"fLaC-audio-data")
+        component = File(name="Original.flac", file=str(source))
+
+        song = await plugin._store_library_file(
+            component,
+            "Song",
+            "Artist",
+        )
+
+        assert song["source"] == "library"
+        assert Path(song["path"]).read_bytes() == b"fLaC-audio-data"
+        assert plugin.library.search("Song Artist")[0]["id"] == song["id"]
+
+    asyncio.run(scenario())
+
+
+def test_play_search_merges_library_before_netease_results():
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        local_song = {
+            "id": "local:1",
+            "name": "Song",
+            "artist": "Artist",
+            "source": "library",
+            "path": "library.flac",
+        }
+        plugin.library = SimpleNamespace(search=lambda keyword, limit: [local_song])
+        plugin.music = SimpleNamespace(
+            configuration_error="",
+            search=AsyncMock(return_value=[
+                {"id": 1, "name": "Song", "artist": "Artist"},
+                {"id": 2, "name": "Song 2", "artist": "Artist 2"},
+            ]),
+            format_search_result=lambda songs, operation: "search results",
+        )
+        plugin._is_aiocqhttp_event = lambda event: True
+        plugin._send_aiocqhttp_message = AsyncMock(return_value=101)
+        plugin._set_pending_selection = AsyncMock()
+        event = FakeEvent(message="/点歌 Song")
+
+        error = await plugin._begin_selection(event, "Song", operation="play")
+
+        assert error is None
+        pending_songs = plugin._set_pending_selection.await_args.args[1]
+        assert pending_songs == [
+            local_song,
+            {
+                "id": 2,
+                "name": "Song 2",
+                "artist": "Artist 2",
+                "source": "netease",
+            },
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_library_song_uses_stored_file_and_cleans_messages():
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        stored_song = {
+            "id": "local:1",
+            "name": "Song",
+            "artist": "Artist",
+            "source": "library",
+            "path": "library.flac",
+        }
+        plugin.library = SimpleNamespace(get_song=lambda song_id: stored_song)
+        plugin._recall_messages = AsyncMock()
+        plugin._send_library_loading_notice = AsyncMock(return_value=303)
+        plugin._send_voice = AsyncMock(return_value=True)
+        event = FakeEvent()
+
+        result = await plugin._send_library_song(
+            event,
+            stored_song,
+            cleanup_message_ids=(101, 202),
+        )
+
+        assert result is True
+        plugin._send_voice.assert_awaited_once_with(
+            event,
+            stored_song,
+            "library.flac",
+        )
+        assert plugin._recall_messages.await_args_list == [
+            ((event, 101, 202), {}),
+            ((event, 303), {}),
+        ]
+        assert event.stopped
 
     asyncio.run(scenario())

@@ -2,20 +2,21 @@ import asyncio
 import json
 import re
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from astrbot.api.event import filter, AstrMessageEvent
-from astrbot.api.star import Context, Star, register
+from astrbot.api.star import Context, Star, StarTools, register
 from astrbot.api import logger
 from astrbot.api.message_components import File, Plain
 from astrbot.core.message.components import Record
 from astrbot.core.config.astrbot_config import AstrBotConfig
 
-from .core.music_api import MusicAPI
+from .core.music_api import DownloadTooLargeError, MusicAPI
 from .core.card_signer import CardSigner
+from .core.local_library import LocalMusicLibrary
 
 
 VOICE_LOADING_ESTIMATES = {
@@ -32,6 +33,9 @@ QUALITY_DISPLAY_NAMES = {
     "lossless": "无损音质",
     "hires": "Hi-Res 音质",
 }
+MAX_LIBRARY_FILE_SIZE = 50 * 1024 * 1024
+LIBRARY_METADATA_TIMEOUT = 120
+LIBRARY_FILE_TIMEOUT = 300
 
 
 @dataclass
@@ -41,7 +45,16 @@ class PendingSelection:
     operation: str = "play"
 
 
-@register("music_pro", "一只小白", "点歌插件Pro", "v1.4.0")
+@dataclass
+class LibraryUploadSession:
+    stage: str = "metadata"
+    name: str = ""
+    artist: str = ""
+    timeout_task: asyncio.Task | None = None
+    message_ids: list[Any] = field(default_factory=list)
+
+
+@register("music_pro", "一只小白", "点歌插件Pro", "v1.5.0")
 class MusicPlugin(Star):
 
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -59,17 +72,27 @@ class MusicPlugin(Star):
             cookie=nodejs_cookie,
         )
         self.signer = CardSigner()
+        self.library = LocalMusicLibrary(
+            StarTools.get_data_dir("astrbot_plugin_music_pro")
+        )
         self._pending_selections: dict[str, PendingSelection] = {}
         self._selection_timeouts: dict[str, asyncio.Task] = {}
+        self._library_uploads: dict[str, LibraryUploadSession] = {}
 
     async def terminate(self):
         timeout_tasks = list(self._selection_timeouts.values())
+        timeout_tasks.extend(
+            session.timeout_task
+            for session in self._library_uploads.values()
+            if session.timeout_task is not None
+        )
         for task in timeout_tasks:
             task.cancel()
         if timeout_tasks:
             await asyncio.gather(*timeout_tasks, return_exceptions=True)
         self._pending_selections.clear()
         self._selection_timeouts.clear()
+        self._library_uploads.clear()
         await self.music.close()
         await self.signer.close()
 
@@ -141,6 +164,169 @@ class MusicPlugin(Star):
             self._expire_selection(key, event)
         )
 
+    def _clear_library_upload(self, key: str) -> LibraryUploadSession | None:
+        session = self._library_uploads.pop(key, None)
+        if (
+            session
+            and session.timeout_task
+            and session.timeout_task is not asyncio.current_task()
+        ):
+            session.timeout_task.cancel()
+        return session
+
+    async def _expire_library_upload(
+        self,
+        key: str,
+        event: AstrMessageEvent,
+        expected_stage: str,
+    ) -> None:
+        delay = (
+            LIBRARY_METADATA_TIMEOUT
+            if expected_stage == "metadata"
+            else LIBRARY_FILE_TIMEOUT
+        )
+        try:
+            await asyncio.sleep(delay)
+            session = self._library_uploads.get(key)
+            if not session or session.stage != expected_stage:
+                return
+            expired = self._clear_library_upload(key)
+            if expired:
+                await self._recall_messages(event, *expired.message_ids)
+            await self._send_trackable_text(
+                event,
+                "曲库上传已超时，需要的话请重新发送 /曲库上传",
+            )
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            logger.warning(f"发送曲库上传超时提示失败: {e}")
+
+    def _reset_library_upload_timeout(
+        self,
+        key: str,
+        event: AstrMessageEvent,
+    ) -> None:
+        session = self._library_uploads.get(key)
+        if not session:
+            return
+        if session.timeout_task:
+            session.timeout_task.cancel()
+        session.timeout_task = asyncio.create_task(
+            self._expire_library_upload(key, event, session.stage)
+        )
+
+    @staticmethod
+    def _parse_library_metadata(text: str) -> tuple[str, str] | None:
+        separators = list(re.finditer(r"\s*[-－—]\s*", text.strip()))
+        if not separators:
+            return None
+        separator = separators[-1]
+        name = text[:separator.start()].strip()
+        artist = text[separator.end():].strip()
+        if not name or not artist or len(name) > 100 or len(artist) > 100:
+            return None
+        return name, artist
+
+    @staticmethod
+    def _declared_file_size(event: AstrMessageEvent, component: File) -> int | None:
+        sizes = []
+        for attribute in ("size", "file_size", "size_bytes"):
+            value = getattr(component, attribute, None)
+            try:
+                if value is not None:
+                    sizes.append(int(value))
+            except (TypeError, ValueError):
+                pass
+
+        raw_event = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        raw_segments = None
+        if isinstance(raw_event, dict):
+            raw_segments = raw_event.get("message")
+        else:
+            raw_segments = getattr(raw_event, "message", None)
+            if raw_segments is None and hasattr(raw_event, "get"):
+                raw_segments = raw_event.get("message")
+        if not isinstance(raw_segments, list):
+            return max(sizes) if sizes else None
+        for segment in raw_segments:
+            if not isinstance(segment, dict) or segment.get("type") != "file":
+                continue
+            data = segment.get("data")
+            if not isinstance(data, dict):
+                continue
+            for key in ("file_size", "size"):
+                try:
+                    if data.get(key) is not None:
+                        sizes.append(int(data[key]))
+                except (TypeError, ValueError):
+                    pass
+        return max(sizes) if sizes else None
+
+    @staticmethod
+    def _copy_local_file_limited(source: Path, destination: Path) -> None:
+        written = 0
+        with source.open("rb") as source_file, destination.open("wb") as output:
+            while chunk := source_file.read(256 * 1024):
+                if written + len(chunk) > MAX_LIBRARY_FILE_SIZE:
+                    raise DownloadTooLargeError
+                output.write(chunk)
+                written += len(chunk)
+
+    async def _store_library_file(
+        self,
+        component: File,
+        name: str,
+        artist: str,
+    ) -> dict:
+        original_name = str(component.name or "audio")
+        source = await component.get_file(allow_return_url=True)
+        if not source:
+            raise ValueError("无法取得上传文件")
+
+        source_name = original_name
+        if not Path(source_name).suffix and MusicAPI._is_http_url(source):
+            source_name = Path(urlsplit(source).path).name
+        extension = self.library.validate_extension(source_name)
+        if not extension:
+            raise ValueError("仅支持 mp3、flac、m4a、aac、ogg、opus、wav、wma、ape")
+
+        staging_path = self.library.create_staging_path(extension)
+        try:
+            if MusicAPI._is_http_url(source):
+                downloaded = await self.music.download_audio(
+                    source,
+                    staging_path,
+                    max_bytes=MAX_LIBRARY_FILE_SIZE,
+                )
+                if not downloaded:
+                    raise ValueError("音频文件下载失败")
+            else:
+                local_source = Path(await component.get_file()).resolve(strict=True)
+                if local_source.stat().st_size > MAX_LIBRARY_FILE_SIZE:
+                    raise DownloadTooLargeError
+                await asyncio.to_thread(
+                    self._copy_local_file_limited,
+                    local_source,
+                    staging_path,
+                )
+
+            size_bytes = staging_path.stat().st_size
+            if size_bytes <= 0:
+                raise ValueError("音频文件为空")
+            if size_bytes > MAX_LIBRARY_FILE_SIZE:
+                raise DownloadTooLargeError
+            return self.library.add_song(
+                name=name,
+                artist=artist,
+                original_name=original_name,
+                staging_path=staging_path,
+                extension=extension,
+                size_bytes=size_bytes,
+            )
+        finally:
+            staging_path.unlink(missing_ok=True)
+
     @staticmethod
     def _is_aiocqhttp_event(event: AstrMessageEvent) -> bool:
         try:
@@ -196,6 +382,23 @@ class MusicPlugin(Star):
         self._ensure_onebot_success(response, action)
         return self._extract_message_id(response)
 
+    async def _send_trackable_text(
+        self,
+        event: AstrMessageEvent,
+        text: str,
+    ) -> Any:
+        """Send text and return its message ID when the adapter exposes one."""
+        if self._is_aiocqhttp_event(event):
+            try:
+                return await self._send_aiocqhttp_message(
+                    event,
+                    [{"type": "text", "data": {"text": text}}],
+                )
+            except Exception as e:
+                logger.warning(f"直发曲库提示失败，将使用兼容路径: {e}")
+        await event.send(event.plain_result(text))
+        return None
+
     async def _recall_messages(self, event: AstrMessageEvent, *message_ids: Any) -> None:
         if not self._is_aiocqhttp_event(event):
             return
@@ -211,11 +414,29 @@ class MusicPlugin(Star):
             except Exception as e:
                 logger.warning(f"撤回消息 {message_id} 失败: {e}")
 
+    async def _replace_library_upload_notice(
+        self,
+        event: AstrMessageEvent,
+        session: LibraryUploadSession,
+        text: str,
+        *additional_message_ids: Any,
+    ) -> None:
+        await self._recall_messages(
+            event,
+            *session.message_ids,
+            *additional_message_ids,
+        )
+        session.message_ids.clear()
+        message_id = await self._send_trackable_text(event, text)
+        if message_id is not None:
+            session.message_ids.append(message_id)
+
     async def _send_voice(self, event: AstrMessageEvent, song: dict, audio: str) -> bool:
         title = f"亚托莉为你播放：{song['name']} - {song['artist']}"
+        is_remote_audio = MusicAPI._is_http_url(audio)
 
         # 直接把 URL 交给 OneBot/NapCat，避免 AstrBot 先下载再转 Base64。
-        if self._is_aiocqhttp_event(event):
+        if self._is_aiocqhttp_event(event) and is_remote_audio:
             try:
                 await self._send_aiocqhttp_message(
                     event,
@@ -229,9 +450,14 @@ class MusicPlugin(Star):
                 logger.warning(f"语音直链发送失败，将尝试 Base64 兼容路径: {e}")
 
         try:
+            record = (
+                Record.fromURL(audio)
+                if is_remote_audio
+                else Record.fromFileSystem(audio)
+            )
             await event.send(event.chain_result([
                 Plain(title),
-                Record.fromURL(audio),
+                record,
             ]))
             return True
         except Exception as e:
@@ -260,6 +486,26 @@ class MusicPlugin(Star):
             await event.send(event.plain_result(text))
         except Exception as e:
             logger.warning(f"发送语音加载提示失败: {e}")
+        return None
+
+    async def _send_library_loading_notice(
+        self,
+        event: AstrMessageEvent,
+        song: dict,
+    ) -> Any:
+        text = f"亚托莉正在从曲库准备《{song['name']}》的语音，请稍等一下♪"
+        if self._is_aiocqhttp_event(event):
+            try:
+                return await self._send_aiocqhttp_message(
+                    event,
+                    [{"type": "text", "data": {"text": text}}],
+                )
+            except Exception as e:
+                logger.warning(f"直发曲库加载提示失败，将使用兼容路径: {e}")
+        try:
+            await event.send(event.plain_result(text))
+        except Exception as e:
+            logger.warning(f"发送曲库加载提示失败: {e}")
         return None
 
     async def _send_download_loading_notice(
@@ -324,6 +570,38 @@ class MusicPlugin(Star):
             return False
 
     # ---------- 发送歌曲 ----------
+    async def _send_library_song(
+        self,
+        event: AstrMessageEvent,
+        song: dict,
+        cleanup_message_ids: tuple[Any, ...] = (),
+    ) -> bool:
+        stored_song = self.library.get_song(song["id"])
+        if not stored_song or not stored_song.get("path"):
+            await self._recall_messages(event, *cleanup_message_ids)
+            await event.send(event.plain_result("这首曲库歌曲的文件已经不存在了……"))
+            event.stop_event()
+            return False
+
+        await self._recall_messages(event, *cleanup_message_ids)
+        loading_message_id = await self._send_library_loading_notice(
+            event,
+            stored_song,
+        )
+        voice_sent = await self._send_voice(
+            event,
+            stored_song,
+            stored_song["path"],
+        )
+        if loading_message_id is not None:
+            await self._recall_messages(event, loading_message_id)
+        if not voice_sent:
+            await event.send(
+                event.plain_result("曲库音频发送失败了，请联系管理员检查文件格式")
+            )
+        event.stop_event()
+        return voice_sent
+
     async def _send_song(
         self,
         event: AstrMessageEvent,
@@ -331,6 +609,9 @@ class MusicPlugin(Star):
         cleanup_message_ids: tuple[Any, ...] = (),
     ):
         """发送歌曲卡片和语音，失败时降级为文本链接。"""
+        if song.get("source") == "library":
+            await self._send_library_song(event, song, cleanup_message_ids)
+            return
         logger.info(f"正在获取《{song['name']}》的播放链接...")
 
         # 获取音频直链
@@ -497,11 +778,38 @@ class MusicPlugin(Star):
         keyword: str,
         operation: str,
     ) -> str | None:
-        songs = await self.music.search(keyword)
+        local_songs = (
+            self.library.search(keyword, limit=10)
+            if operation == "play"
+            else []
+        )
+        remote_songs = []
+        if not self.music.configuration_error:
+            remote_songs = await self.music.search(keyword)
+            for song in remote_songs:
+                song.setdefault("source", "netease")
+
+        songs = []
+        seen = set()
+        for song in [*local_songs, *remote_songs]:
+            identity = (
+                str(song.get("name", "")).casefold(),
+                str(song.get("artist", "")).casefold(),
+            )
+            if identity in seen:
+                continue
+            seen.add(identity)
+            songs.append(song)
+            if len(songs) >= 10:
+                break
         if not songs:
+            if self.music.configuration_error:
+                return (
+                    "本地曲库中没有找到这首歌，而且网易云服务配置无效："
+                    f"{self.music.configuration_error}"
+                )
             return f"亚托莉没有找到与「{keyword}」相关的歌曲……"
 
-        songs = songs[:10]
         search_result = self.music.format_search_result(songs, operation=operation)
         prompt_message_id = None
         if self._is_aiocqhttp_event(event):
@@ -524,6 +832,164 @@ class MusicPlugin(Star):
         )
         event.stop_event()
         return None
+
+    # ---------- 曲库上传会话 ----------
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=1100)
+    async def on_library_upload_input(self, event: AstrMessageEvent):
+        key = self._selection_key(event)
+        session = self._library_uploads.get(key)
+        if not session:
+            return
+
+        message = event.message_str.strip()
+        if message in {"/曲库上传", "曲库上传"}:
+            previous = self._clear_library_upload(key)
+            if previous:
+                await self._recall_messages(event, *previous.message_ids)
+            return
+
+        event.stop_event()
+        input_message_id = self._event_message_id(event)
+        if message in {"/取消", "取消", "/取消上传", "取消上传"}:
+            cancelled = self._clear_library_upload(key)
+            if cancelled:
+                await self._recall_messages(
+                    event,
+                    *cancelled.message_ids,
+                    input_message_id,
+                )
+            await self._send_trackable_text(
+                event,
+                "好吧，亚托莉已取消这次曲库上传",
+            )
+            return
+
+        if session.stage == "metadata":
+            metadata = self._parse_library_metadata(message)
+            if not metadata:
+                self._reset_library_upload_timeout(key, event)
+                await self._replace_library_upload_notice(
+                    event,
+                    session,
+                    "格式不对哦，请按“歌名-作者”发送，例如："
+                    "Grand Blue-湘南乃風\n发送 /取消 可退出上传",
+                    input_message_id,
+                )
+                return
+            session.name, session.artist = metadata
+            session.stage = "file"
+            self._reset_library_upload_timeout(key, event)
+            await self._replace_library_upload_notice(
+                event,
+                session,
+                f"记下啦：《{session.name}》- {session.artist}\n"
+                "现在请上传一个音频文件，大小不能超过 50 MB",
+                input_message_id,
+            )
+            return
+
+        files = [
+            component
+            for component in event.get_messages()
+            if isinstance(component, File)
+        ]
+        if len(files) != 1:
+            self._reset_library_upload_timeout(key, event)
+            await self._replace_library_upload_notice(
+                event,
+                session,
+                "请一次上传一个音频文件，大小不能超过 50 MB",
+                input_message_id,
+            )
+            return
+
+        component = files[0]
+        declared_size = self._declared_file_size(event, component)
+        if declared_size is not None and declared_size > MAX_LIBRARY_FILE_SIZE:
+            self._reset_library_upload_timeout(key, event)
+            await self._replace_library_upload_notice(
+                event,
+                session,
+                "这个文件超过 50 MB 啦，请换一个更小的音频文件",
+                input_message_id,
+            )
+            return
+
+        try:
+            song = await self._store_library_file(
+                component,
+                session.name,
+                session.artist,
+            )
+        except DownloadTooLargeError:
+            self._reset_library_upload_timeout(key, event)
+            await self._replace_library_upload_notice(
+                event,
+                session,
+                "这个文件实际大小超过 50 MB，请换一个文件",
+                input_message_id,
+            )
+            return
+        except (OSError, ValueError) as e:
+            self._reset_library_upload_timeout(key, event)
+            await self._replace_library_upload_notice(
+                event,
+                session,
+                f"音频没有保存成功：{e}",
+                input_message_id,
+            )
+            return
+        except Exception as e:
+            logger.exception(f"曲库音频保存失败: {e}")
+            self._reset_library_upload_timeout(key, event)
+            await self._replace_library_upload_notice(
+                event,
+                session,
+                "曲库保存时出了点问题，请稍后重试",
+                input_message_id,
+            )
+            return
+
+        completed = self._clear_library_upload(key)
+        if completed:
+            await self._recall_messages(
+                event,
+                *completed.message_ids,
+                input_message_id,
+            )
+        size_mb = song["size_bytes"] / 1024 / 1024
+        await self._send_trackable_text(
+            event,
+            f"曲库上传完成♪《{song['name']}》- {song['artist']} "
+            f"({size_mb:.1f} MB)",
+        )
+
+    @filter.command("曲库上传")
+    async def on_library_upload(self, event: AstrMessageEvent):
+        key = self._selection_key(event)
+        previous_selection = self._clear_pending_selection(key)
+        if previous_selection and previous_selection.prompt_message_id is not None:
+            await self._recall_messages(
+                event,
+                previous_selection.prompt_message_id,
+            )
+        previous_upload = self._clear_library_upload(key)
+        if previous_upload:
+            await self._recall_messages(event, *previous_upload.message_ids)
+        session = LibraryUploadSession()
+        command_message_id = self._event_message_id(event)
+        if command_message_id is not None:
+            session.message_ids.append(command_message_id)
+        self._library_uploads[key] = session
+        self._reset_library_upload_timeout(key, event)
+        prompt_message_id = await self._send_trackable_text(
+            event,
+            "请发送歌曲信息，格式为“歌名-作者”\n"
+            "例如：Grand Blue-湘南乃風\n发送 /取消 可退出上传",
+        )
+        if prompt_message_id is not None:
+            session.message_ids.append(prompt_message_id)
+        event.stop_event()
 
     # ---------- 数字选择 ----------
     @filter.regex(r"^\d+$", priority=1000)
@@ -570,12 +1036,6 @@ class MusicPlugin(Star):
     @filter.command("点歌")
     async def on_search(self, event: AstrMessageEvent):
         ''' /点歌 名称'''
-        if self.music.configuration_error:
-            yield event.plain_result(
-                f"点歌服务配置无效：{self.music.configuration_error}，请联系管理员"
-            )
-            return
-
         kw = self._extract_keyword(event.message_str)
         if not kw:
             yield event.plain_result("请告诉亚托莉歌名，例如：/点歌 天下")
@@ -620,14 +1080,24 @@ class MusicPlugin(Star):
         Args:
             song_name (str): 歌曲名称，可包含歌手名
         """
-        if self.music.configuration_error:
-            return f"点歌服务配置无效：{self.music.configuration_error}"
-
-        songs = await self.music.search(song_name)
+        songs = self.library.search(song_name, limit=1)
+        if not songs and not self.music.configuration_error:
+            songs = await self.music.search(song_name)
         if not songs:
+            if self.music.configuration_error:
+                return f"点歌服务配置无效：{self.music.configuration_error}"
             return f"亚托莉没有找到与「{song_name}」相关的歌曲……"
 
         song = songs[0]
+        if song.get("source") == "library":
+            sent = await self._send_library_song(event, song)
+            if sent:
+                return (
+                    f"亚托莉已经从曲库为你播放《{song['name']}》"
+                    f"- {song['artist']}啦！"
+                )
+            return f"曲库中的《{song['name']}》暂时无法播放"
+
         audio = await self.music.get_song_url(song["id"])
         if not audio:
             return f"呜……亚托莉暂时找不到《{song['name']}》的音源"
