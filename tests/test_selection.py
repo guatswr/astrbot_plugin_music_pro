@@ -600,6 +600,84 @@ def test_library_upload_metadata_recalls_previous_step_messages():
     asyncio.run(scenario())
 
 
+def test_repeated_library_notice_keeps_existing_prompt():
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        plugin._recall_messages = AsyncMock()
+        plugin._send_trackable_text = AsyncMock(return_value=303)
+        event = FakeEvent()
+        session = LibraryUploadSession(
+            stage="file",
+            message_ids=[101],
+            notice_text="请上传音频文件",
+        )
+
+        await plugin._replace_library_upload_notice(
+            event,
+            session,
+            "请上传音频文件",
+            202,
+        )
+
+        plugin._recall_messages.assert_awaited_once_with(event, 202)
+        plugin._send_trackable_text.assert_not_awaited()
+        assert session.message_ids == [101]
+
+    asyncio.run(scenario())
+
+
+def test_library_upload_ignores_duplicate_message_id():
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        plugin._library_uploads = {}
+        plugin._store_library_file = AsyncMock()
+        plugin._replace_library_upload_notice = AsyncMock()
+        component = File(name="song.flac", file="song.flac")
+        event = FakeEvent(message="", message_id=202, messages=[component])
+        key = plugin._selection_key(event)
+        plugin._library_uploads[key] = LibraryUploadSession(
+            stage="file",
+            name="Song",
+            artist="Artist",
+            processed_message_ids={"202"},
+        )
+
+        await plugin.on_library_upload_input(event)
+
+        plugin._store_library_file.assert_not_awaited()
+        plugin._replace_library_upload_notice.assert_not_awaited()
+        assert event.sent == []
+        assert event.stopped
+
+    asyncio.run(scenario())
+
+
+def test_library_upload_ignores_empty_file_stage_event():
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        plugin._library_uploads = {}
+        plugin._replace_library_upload_notice = AsyncMock()
+        event = FakeEvent(message="", message_id=202, messages=[])
+        key = plugin._selection_key(event)
+        plugin._library_uploads[key] = LibraryUploadSession(
+            stage="file",
+            name="Song",
+            artist="Artist",
+            message_ids=[101],
+            notice_text="现在请上传一个音频文件，大小不能超过 50 MB",
+        )
+
+        await plugin.on_library_upload_input(event)
+
+        plugin._replace_library_upload_notice.assert_not_awaited()
+        assert plugin._library_uploads[key].message_ids == [101]
+        assert event.sent == []
+        assert event.stopped
+        plugin._clear_library_upload(key)
+
+    asyncio.run(scenario())
+
+
 def test_library_upload_rejects_declared_file_over_50_mb():
     async def scenario():
         plugin = object.__new__(MusicPlugin)

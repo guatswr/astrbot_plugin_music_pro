@@ -56,9 +56,11 @@ class LibraryUploadSession:
     artist: str = ""
     timeout_task: asyncio.Task | None = None
     message_ids: list[Any] = field(default_factory=list)
+    notice_text: str = ""
+    processed_message_ids: set[str] = field(default_factory=set)
 
 
-@register("music_pro", "一只小白", "点歌插件Pro", "v1.6.1")
+@register("music_pro", "一只小白", "点歌插件Pro", "v1.6.2")
 class MusicPlugin(Star):
 
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -463,6 +465,9 @@ class MusicPlugin(Star):
         text: str,
         *additional_message_ids: Any,
     ) -> None:
+        if session.notice_text == text:
+            await self._recall_messages(event, *additional_message_ids)
+            return
         await self._recall_messages(
             event,
             *session.message_ids,
@@ -470,6 +475,7 @@ class MusicPlugin(Star):
         )
         session.message_ids.clear()
         message_id = await self._send_trackable_text(event, text)
+        session.notice_text = text
         if message_id is not None:
             session.message_ids.append(message_id)
 
@@ -1017,6 +1023,11 @@ class MusicPlugin(Star):
 
         event.stop_event()
         input_message_id = self._event_message_id(event)
+        if input_message_id is not None:
+            normalized_message_id = str(input_message_id)
+            if normalized_message_id in session.processed_message_ids:
+                return
+            session.processed_message_ids.add(normalized_message_id)
         if message in {"/取消", "取消", "/取消上传", "取消上传"}:
             cancelled = self._clear_library_upload(key)
             if cancelled:
@@ -1061,6 +1072,8 @@ class MusicPlugin(Star):
             if isinstance(component, File)
         ]
         if len(files) != 1:
+            if not message and not files:
+                return
             self._reset_library_upload_timeout(key, event)
             await self._replace_library_upload_notice(
                 event,
@@ -1154,11 +1167,12 @@ class MusicPlugin(Star):
             session.message_ids.append(command_message_id)
         self._library_uploads[key] = session
         self._reset_library_upload_timeout(key, event)
-        prompt_message_id = await self._send_trackable_text(
-            event,
+        prompt_text = (
             "请发送歌曲信息，格式为“歌名-作者”\n"
-            "例如：皇后大道东-罗大佑\n发送 /取消 可退出上传",
+            "例如：皇后大道东-罗大佑\n发送 /取消 可退出上传"
         )
+        prompt_message_id = await self._send_trackable_text(event, prompt_text)
+        session.notice_text = prompt_text
         if prompt_message_id is not None:
             session.message_ids.append(prompt_message_id)
         event.stop_event()
