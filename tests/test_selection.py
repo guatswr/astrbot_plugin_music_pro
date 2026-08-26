@@ -55,6 +55,7 @@ def make_plugin():
     plugin._pending_selections = {}
     plugin._selection_timeouts = {}
     plugin._send_song = AsyncMock()
+    plugin._send_download = AsyncMock()
     return plugin
 
 
@@ -62,10 +63,12 @@ def test_plugin_injects_configured_audio_quality():
     plugin = MusicPlugin(None, {
         "nodejs_base_url": "https://music.example",
         "audio_quality": "lossless",
+        "download_quality": "hires",
         "nodejs_cookie": "MUSIC_U=member-token; __csrf=csrf-token",
     })
 
     assert plugin.music.audio_quality == "lossless"
+    assert plugin.music.download_quality == "hires"
     assert plugin.music.cookie == "MUSIC_U=member-token; __csrf=csrf-token"
 
 
@@ -115,6 +118,31 @@ def test_out_of_range_reply_keeps_pending_selection():
         plugin._send_song.assert_not_awaited()
         assert key in plugin._pending_selections
         assert event.sent == ["这个序号不对哦，请回复 1 到 1 之间的数字"]
+        assert event.stopped
+
+    asyncio.run(scenario())
+
+
+def test_numeric_reply_routes_download_selection():
+    async def scenario():
+        plugin = make_plugin()
+        event = FakeEvent(message="1")
+        song = {"id": 1, "name": "Song", "artist": "Artist"}
+        key = plugin._selection_key(event)
+        plugin._pending_selections[key] = PendingSelection(
+            songs=[song],
+            prompt_message_id=101,
+            operation="download",
+        )
+
+        await plugin.on_selection(event)
+
+        plugin._send_download.assert_awaited_once_with(
+            event,
+            song,
+            cleanup_message_ids=(101, 202),
+        )
+        plugin._send_song.assert_not_awaited()
         assert event.stopped
 
     asyncio.run(scenario())
@@ -245,7 +273,7 @@ def test_search_list_message_id_is_stored_for_recall():
         plugin.music = SimpleNamespace(
             configuration_error="",
             search=AsyncMock(return_value=songs),
-            format_search_result=lambda value: "search results",
+            format_search_result=lambda value, operation: "search results",
         )
         plugin._is_aiocqhttp_event = lambda event: True
         plugin._send_aiocqhttp_message = AsyncMock(return_value=101)
@@ -255,7 +283,103 @@ def test_search_list_message_id_is_stored_for_recall():
         yielded = [result async for result in plugin.on_search(event)]
 
         assert yielded == []
-        plugin._set_pending_selection.assert_awaited_once_with(event, songs, 101)
+        plugin._set_pending_selection.assert_awaited_once_with(
+            event,
+            songs,
+            101,
+            operation="play",
+        )
         assert event.stopped
+
+    asyncio.run(scenario())
+
+
+def test_download_filename_uses_song_artist_and_audio_extension():
+    filename = MusicPlugin._download_filename(
+        {"id": 1, "name": "Song/A", "artist": "Artist:*"},
+        "https://music.example/audio/track.flac?token=secret",
+    )
+
+    assert filename == "Song_A-Artist__.flac"
+
+
+def test_download_flow_sends_card_file_and_recalls_messages():
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        audio_url = "https://music.example/audio/track.flac?token=secret"
+        plugin.music = SimpleNamespace(
+            download_quality="lossless",
+            get_song_url=AsyncMock(return_value=audio_url),
+            get_cover=AsyncMock(return_value="https://music.example/cover.jpg"),
+            download_audio=AsyncMock(return_value=True),
+        )
+        plugin._send_card = AsyncMock(return_value=True)
+        plugin._recall_messages = AsyncMock()
+        plugin._send_download_loading_notice = AsyncMock(return_value=303)
+        plugin._send_download_file = AsyncMock(return_value=True)
+        event = FakeEvent()
+        song = {"id": 1, "name": "Song", "artist": "Artist"}
+
+        await plugin._send_download(
+            event,
+            song,
+            cleanup_message_ids=(101, 202),
+        )
+
+        plugin.music.get_song_url.assert_awaited_once_with(
+            1,
+            quality="lossless",
+            allow_preview=False,
+        )
+        plugin._send_card.assert_awaited_once_with(
+            event,
+            song,
+            audio_url,
+            "https://music.example/cover.jpg",
+        )
+        assert plugin._recall_messages.await_args_list == [
+            ((event, 101, 202), {}),
+            ((event, 303), {}),
+        ]
+        download_path = plugin.music.download_audio.await_args.args[1]
+        assert download_path.name == "Song-Artist.flac"
+        plugin._send_download_file.assert_awaited_once_with(
+            event,
+            download_path,
+            "Song-Artist.flac",
+            audio_url,
+        )
+        assert event.stopped
+
+    asyncio.run(scenario())
+
+
+def test_download_command_uses_download_selection_mode():
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        plugin.music = SimpleNamespace(configuration_error="")
+        plugin._begin_selection = AsyncMock(return_value=None)
+        event = FakeEvent(message="/下歌 Grand Blue")
+
+        yielded = [result async for result in plugin.on_download_search(event)]
+
+        assert yielded == []
+        plugin._begin_selection.assert_awaited_once_with(
+            event,
+            "Grand Blue",
+            operation="download",
+        )
+
+    asyncio.run(scenario())
+
+
+def test_download_command_rejects_private_chat():
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        event = FakeEvent(message="/下歌 Song", group="")
+
+        yielded = [result async for result in plugin.on_download_search(event)]
+
+        assert yielded == ["歌曲文件下载目前只支持群聊哦"]
 
     asyncio.run(scenario())

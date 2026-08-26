@@ -88,6 +88,45 @@ def test_song_url_falls_back_when_new_api_returns_preview():
     }
 
 
+def test_song_url_accepts_independent_download_quality():
+    client = MusicAPI(
+        "https://music.example",
+        audio_quality="standard",
+        download_quality="hires",
+    )
+    client._get_json = AsyncMock(return_value={
+        "code": 200,
+        "data": [{
+            "url": "https://music.example/full.flac",
+            "freeTrialInfo": None,
+        }],
+    })
+
+    result = asyncio.run(client.get_song_url(1, quality=client.download_quality))
+
+    assert result == "https://music.example/full.flac"
+    assert client._get_json.await_args.kwargs == {
+        "params": {"id": 1, "level": "hires"},
+        "use_auth": True,
+    }
+
+
+def test_song_download_rejects_preview_only_source():
+    client = MusicAPI("https://music.example")
+    client._get_json = AsyncMock(return_value={
+        "code": 200,
+        "data": [{
+            "url": "https://music.example/preview.mp3",
+            "freeTrialInfo": {"start": 0, "end": 30},
+        }],
+    })
+
+    result = asyncio.run(client.get_song_url(1, allow_preview=False))
+
+    assert result == ""
+    assert client._get_json.await_count == 2
+
+
 def test_authenticated_api_request_sends_cookie_header():
     class Response:
         status = 200
@@ -152,9 +191,14 @@ def test_external_request_does_not_receive_login_cookie():
 
 
 def test_invalid_audio_quality_falls_back_to_exhigh():
-    client = MusicAPI("https://music.example", audio_quality="unknown")
+    client = MusicAPI(
+        "https://music.example",
+        audio_quality="unknown",
+        download_quality="unknown",
+    )
 
     assert client.audio_quality == "exhigh"
+    assert client.download_quality == "lossless"
 
 
 def test_cookie_rejects_header_injection():
@@ -173,3 +217,46 @@ def test_search_result_uses_atri_voice():
 
     assert "高性能的亚托莉" in result
     assert "亚托莉马上为你播放" in result
+
+
+def test_download_search_result_uses_download_action():
+    result = MusicAPI.format_search_result(
+        [{"name": "Song", "artist": "Artist"}],
+        operation="download",
+    )
+
+    assert "亚托莉马上为你下载" in result
+
+
+def test_download_audio_streams_response_to_file(tmp_path):
+    class Content:
+        async def iter_chunked(self, size):
+            yield b"first-"
+            yield b"second"
+
+    class Response:
+        status = 200
+        content = Content()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+    async def scenario():
+        client = MusicAPI("https://music.example")
+        session = SimpleNamespace(get=Mock(return_value=Response()))
+        client._get_session = AsyncMock(return_value=session)
+        target = tmp_path / "Song-Artist.mp3"
+
+        result = await client.download_audio(
+            "https://music.example/full.mp3",
+            target,
+        )
+
+        assert result is True
+        assert target.read_bytes() == b"first-second"
+        assert session.get.call_args.kwargs["timeout"].total == 300
+
+    asyncio.run(scenario())

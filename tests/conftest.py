@@ -31,6 +31,12 @@ except ModuleNotFoundError:
         def fromURL(cls, url):
             return cls()
 
+    class File:
+        def __init__(self, name, file="", url=""):
+            self.name = name
+            self.file = file
+            self.url = url
+
     def register(*args, **kwargs):
         return lambda cls: cls
 
@@ -61,5 +67,6 @@ except ModuleNotFoundError:
     modules["astrbot.api.star"].Star = Star
     modules["astrbot.api.star"].register = register
     modules["astrbot.api.message_components"].Plain = Plain
+    modules["astrbot.api.message_components"].File = File
     modules["astrbot.core.message.components"].Record = Record
     modules["astrbot.core.config.astrbot_config"].AstrBotConfig = dict

@@ -1,3 +1,4 @@
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -5,7 +6,9 @@ from astrbot.api import logger
 
 
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=12, connect=4)
+DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(total=300, connect=10, sock_read=60)
 DEFAULT_AUDIO_QUALITY = "exhigh"
+DEFAULT_DOWNLOAD_QUALITY = "lossless"
 AUDIO_QUALITY_BITRATES = {
     "standard": 128000,
     "higher": 192000,
@@ -22,6 +25,7 @@ class MusicAPI:
         self,
         base_url: str,
         audio_quality: str = DEFAULT_AUDIO_QUALITY,
+        download_quality: str = DEFAULT_DOWNLOAD_QUALITY,
         cookie: str = "",
     ):
         self.base_url = (base_url or "").strip().rstrip("/")
@@ -33,6 +37,14 @@ class MusicAPI:
             )
             normalized_quality = DEFAULT_AUDIO_QUALITY
         self.audio_quality = normalized_quality
+        normalized_download_quality = str(download_quality or "").strip().lower()
+        if normalized_download_quality not in AUDIO_QUALITY_BITRATES:
+            logger.warning(
+                f"不支持的下载音质 {download_quality!r}，"
+                f"将使用 {DEFAULT_DOWNLOAD_QUALITY}"
+            )
+            normalized_download_quality = DEFAULT_DOWNLOAD_QUALITY
+        self.download_quality = normalized_download_quality
         self._session = None
 
     @property
@@ -158,16 +170,27 @@ class MusicAPI:
             logger.warning(f"获取封面失败: {type(e).__name__}: {e}")
         return ""
 
-    async def get_song_url(self, song_id: int) -> str:
+    async def get_song_url(
+        self,
+        song_id: int,
+        quality: str | None = None,
+        allow_preview: bool = True,
+    ) -> str:
         """优先获取非试听的高音质播放地址，并兼容旧版接口。"""
+        selected_quality = str(quality or self.audio_quality).strip().lower()
+        if selected_quality not in AUDIO_QUALITY_BITRATES:
+            logger.warning(
+                f"不支持的临时音质 {quality!r}，将使用 {self.audio_quality}"
+            )
+            selected_quality = self.audio_quality
         requests = (
             (
                 "song/url/v1",
-                {"id": song_id, "level": self.audio_quality},
+                {"id": song_id, "level": selected_quality},
             ),
             (
                 "song/url",
-                {"id": song_id, "br": AUDIO_QUALITY_BITRATES[self.audio_quality]},
+                {"id": song_id, "br": AUDIO_QUALITY_BITRATES[selected_quality]},
             ),
         )
         preview_url = ""
@@ -206,18 +229,53 @@ class MusicAPI:
                 logger.warning(
                     "音乐服务仅返回试听音源；会员歌曲需配置 nodejs_cookie"
                 )
+            if not allow_preview:
+                logger.error("下载歌曲不使用试听音源")
+                return ""
             return preview_url
 
         logger.error("音源接口未返回可用地址")
         return ""
 
+    async def download_audio(self, audio_url: str, target_path: str | Path) -> bool:
+        """Stream an audio URL to disk without buffering the whole song."""
+        if not self._is_http_url(audio_url):
+            logger.error("拒绝下载无效的音频地址")
+            return False
+
+        target = Path(target_path)
+        session = await self._get_session()
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            async with session.get(audio_url, timeout=DOWNLOAD_TIMEOUT) as resp:
+                if resp.status not in {200, 206}:
+                    logger.warning(f"音频下载失败: HTTP {resp.status}")
+                    return False
+                written = 0
+                with target.open("wb") as file_obj:
+                    async for chunk in resp.content.iter_chunked(256 * 1024):
+                        if not chunk:
+                            continue
+                        file_obj.write(chunk)
+                        written += len(chunk)
+                if written == 0:
+                    logger.warning("音频下载失败: 响应内容为空")
+                    target.unlink(missing_ok=True)
+                    return False
+                return True
+        except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as e:
+            logger.warning(f"音频下载异常: {type(e).__name__}: {e}")
+            target.unlink(missing_ok=True)
+            return False
+
     @staticmethod
-    def format_search_result(songs: list) -> str:
+    def format_search_result(songs: list, operation: str = "play") -> str:
+        action = "下载" if operation == "download" else "播放"
         lines = ["高性能的亚托莉为你找到了这些歌曲！"]
         for i, s in enumerate(songs, 1):
             lines.append(f"{i}. {s['name']} - {s['artist']}")
         lines.append("──────────────")
-        lines.append("回复数字序号，亚托莉马上为你播放♪")
+        lines.append(f"回复数字序号，亚托莉马上为你{action}♪")
         return "\n".join(lines)
 
     async def close(self):

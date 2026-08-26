@@ -9,3 +9,12 @@ def test_nodejs_cookie_is_visible_in_plugin_config():
     cookie_config = schema["nodejs_cookie"]
     assert cookie_config["type"] == "string"
     assert cookie_config.get("invisible") is not True
+
+
+def test_download_quality_is_configurable():
+    schema_path = Path(__file__).resolve().parents[1] / "_conf_schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+
+    download_quality = schema["download_quality"]
+    assert download_quality["default"] == "lossless"
+    assert "hires" in download_quality["options"]

@@ -1,12 +1,16 @@
 import asyncio
 import json
+import re
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.star import Context, Star, register
 from astrbot.api import logger
-from astrbot.api.message_components import Plain
+from astrbot.api.message_components import File, Plain
 from astrbot.core.message.components import Record
 from astrbot.core.config.astrbot_config import AstrBotConfig
 
@@ -34,9 +38,10 @@ QUALITY_DISPLAY_NAMES = {
 class PendingSelection:
     songs: list[dict]
     prompt_message_id: Any = None
+    operation: str = "play"
 
 
-@register("music_pro", "一只小白", "点歌插件Pro", "v1.3.0")
+@register("music_pro", "一只小白", "点歌插件Pro", "v1.4.0")
 class MusicPlugin(Star):
 
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -44,11 +49,13 @@ class MusicPlugin(Star):
         self.cfg = config
         base_url = config.get("nodejs_base_url", "")
         audio_quality = config.get("audio_quality", "exhigh")
+        download_quality = config.get("download_quality", "lossless")
         nodejs_cookie = config.get("nodejs_cookie", "")
 
         self.music = MusicAPI(
             base_url,
             audio_quality=audio_quality,
+            download_quality=download_quality,
             cookie=nodejs_cookie,
         )
         self.signer = CardSigner()
@@ -67,9 +74,12 @@ class MusicPlugin(Star):
         await self.signer.close()
 
     @staticmethod
-    def _extract_keyword(message: str) -> str:
+    def _extract_keyword(
+        message: str,
+        prefixes: tuple[str, ...] = ("/点歌", "点歌"),
+    ) -> str:
         text = message.strip()
-        for prefix in ("/点歌", "点歌"):
+        for prefix in prefixes:
             if text.startswith(prefix):
                 return text[len(prefix):].strip()
         return text
@@ -98,8 +108,13 @@ class MusicPlugin(Star):
             pending = self._clear_pending_selection(key)
             if pending and pending.prompt_message_id is not None:
                 await self._recall_messages(event, pending.prompt_message_id)
+            command = (
+                "/下载歌曲 歌名"
+                if pending and pending.operation == "download"
+                else "/点歌 歌名"
+            )
             await event.send(
-                event.plain_result("选歌时间到啦，请重新告诉亚托莉：/点歌 歌名")
+                event.plain_result(f"选择时间到啦，请重新告诉亚托莉：{command}")
             )
         except asyncio.CancelledError:
             pass
@@ -111,6 +126,7 @@ class MusicPlugin(Star):
         event: AstrMessageEvent,
         songs: list[dict],
         prompt_message_id: Any = None,
+        operation: str = "play",
     ) -> None:
         key = self._selection_key(event)
         previous = self._clear_pending_selection(key)
@@ -119,6 +135,7 @@ class MusicPlugin(Star):
         self._pending_selections[key] = PendingSelection(
             songs=songs,
             prompt_message_id=prompt_message_id,
+            operation=operation,
         )
         self._selection_timeouts[key] = asyncio.create_task(
             self._expire_selection(key, event)
@@ -245,6 +262,31 @@ class MusicPlugin(Star):
             logger.warning(f"发送语音加载提示失败: {e}")
         return None
 
+    async def _send_download_loading_notice(
+        self,
+        event: AstrMessageEvent,
+        filename: str,
+    ) -> Any:
+        quality = self.music.download_quality
+        quality_name = QUALITY_DISPLAY_NAMES.get(quality, quality)
+        text = (
+            f"亚托莉正在准备「{filename}」的{quality_name}文件～"
+            "下载和上传需要一点时间，请稍等♪"
+        )
+        if self._is_aiocqhttp_event(event):
+            try:
+                return await self._send_aiocqhttp_message(
+                    event,
+                    [{"type": "text", "data": {"text": text}}],
+                )
+            except Exception as e:
+                logger.warning(f"直发歌曲下载提示失败，将使用兼容路径: {e}")
+        try:
+            await event.send(event.plain_result(text))
+        except Exception as e:
+            logger.warning(f"发送歌曲下载提示失败: {e}")
+        return None
+
     async def _send_card(
         self,
         event: AstrMessageEvent,
@@ -321,7 +363,131 @@ class MusicPlugin(Star):
             logger.error(f"文本链接发送失败: {e}")
         event.stop_event()
 
-    # ---------- /点歌 ----------
+    @staticmethod
+    def _download_filename(song: dict, audio_url: str) -> str:
+        extension = Path(urlsplit(audio_url).path).suffix.lower()
+        if extension not in {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".wav"}:
+            extension = ".mp3"
+        stem = f"{song.get('name', '')}-{song.get('artist', '')}"
+        stem = re.sub(r'[\x00-\x1f<>:"/\\|?*]', "_", stem)
+        stem = re.sub(r"\s+", " ", stem).strip(" .")
+        if not stem:
+            stem = f"song-{song.get('id', 'unknown')}"
+        return f"{stem[:120].rstrip(' .')}{extension}"
+
+    async def _send_download_file(
+        self,
+        event: AstrMessageEvent,
+        file_path: Path,
+        filename: str,
+        audio_url: str,
+    ) -> bool:
+        try:
+            await event.send(event.chain_result([
+                File(name=filename, file=str(file_path)),
+            ]))
+            return True
+        except Exception as e:
+            logger.warning(f"本地歌曲文件发送失败，将尝试直链文件: {e}")
+        try:
+            await event.send(event.chain_result([
+                File(name=filename, url=audio_url),
+            ]))
+            return True
+        except Exception as e:
+            logger.warning(f"直链歌曲文件发送失败: {e}")
+            return False
+
+    async def _send_download(
+        self,
+        event: AstrMessageEvent,
+        song: dict,
+        cleanup_message_ids: tuple[Any, ...] = (),
+    ) -> None:
+        """发送歌曲卡片并将完整音频作为命名文件上传。"""
+        quality = self.music.download_quality
+        logger.info(
+            f"正在获取《{song['name']}》的 {quality} 下载链接..."
+        )
+        audio = await self.music.get_song_url(
+            song["id"],
+            quality=quality,
+            allow_preview=False,
+        )
+        if not audio:
+            await self._recall_messages(event, *cleanup_message_ids)
+            await event.send(
+                event.plain_result("呜……亚托莉暂时找不到这首歌的下载音源")
+            )
+            event.stop_event()
+            return
+
+        cover = await self.music.get_cover(song["id"])
+        await self._send_card(event, song, audio, cover)
+        await self._recall_messages(event, *cleanup_message_ids)
+
+        filename = self._download_filename(song, audio)
+        loading_message_id = await self._send_download_loading_notice(
+            event,
+            filename,
+        )
+        file_sent = False
+        try:
+            with tempfile.TemporaryDirectory(prefix="music_pro_") as temp_dir:
+                file_path = Path(temp_dir) / filename
+                downloaded = await self.music.download_audio(audio, file_path)
+                if downloaded:
+                    file_sent = await self._send_download_file(
+                        event,
+                        file_path,
+                        filename,
+                        audio,
+                    )
+        finally:
+            if loading_message_id is not None:
+                await self._recall_messages(event, loading_message_id)
+
+        if not file_sent:
+            await event.send(event.plain_result(
+                f"文件上传失败了……可以先从这里下载：\n{audio}"
+            ))
+        event.stop_event()
+
+    async def _begin_selection(
+        self,
+        event: AstrMessageEvent,
+        keyword: str,
+        operation: str,
+    ) -> str | None:
+        songs = await self.music.search(keyword)
+        if not songs:
+            return f"亚托莉没有找到与「{keyword}」相关的歌曲……"
+
+        songs = songs[:10]
+        search_result = self.music.format_search_result(songs, operation=operation)
+        prompt_message_id = None
+        if self._is_aiocqhttp_event(event):
+            try:
+                prompt_message_id = await self._send_aiocqhttp_message(
+                    event,
+                    [{"type": "text", "data": {"text": search_result}}],
+                )
+            except Exception as e:
+                logger.warning(f"直发歌曲列表失败，将使用兼容路径: {e}")
+                await event.send(event.plain_result(search_result))
+        else:
+            await event.send(event.plain_result(search_result))
+
+        await self._set_pending_selection(
+            event,
+            songs,
+            prompt_message_id,
+            operation=operation,
+        )
+        event.stop_event()
+        return None
+
+    # ---------- 数字选择 ----------
     @filter.regex(r"^\d+$", priority=1000)
     async def on_selection(self, event: AstrMessageEvent):
         key = self._selection_key(event)
@@ -343,16 +509,26 @@ class MusicPlugin(Star):
         if not pending:
             return
         event.stop_event()
-        logger.info(f"收到选歌序号 {idx + 1}，开始发送歌曲")
-        await self._send_song(
-            event,
-            pending.songs[idx],
-            cleanup_message_ids=(
-                pending.prompt_message_id,
-                self._event_message_id(event),
-            ),
+        cleanup_message_ids = (
+            pending.prompt_message_id,
+            self._event_message_id(event),
         )
+        if pending.operation == "download":
+            logger.info(f"收到下载序号 {idx + 1}，开始准备歌曲文件")
+            await self._send_download(
+                event,
+                pending.songs[idx],
+                cleanup_message_ids=cleanup_message_ids,
+            )
+        else:
+            logger.info(f"收到选歌序号 {idx + 1}，开始发送歌曲")
+            await self._send_song(
+                event,
+                pending.songs[idx],
+                cleanup_message_ids=cleanup_message_ids,
+            )
 
+    # ---------- /点歌 ----------
     @filter.command("点歌")
     async def on_search(self, event: AstrMessageEvent):
         ''' /点歌 名称'''
@@ -367,28 +543,35 @@ class MusicPlugin(Star):
             yield event.plain_result("请告诉亚托莉歌名，例如：/点歌 天下")
             return
 
-        songs = await self.music.search(kw)
-        if not songs:
-            yield event.plain_result(f"亚托莉没有找到与「{kw}」相关的歌曲……")
+        error = await self._begin_selection(event, kw, operation="play")
+        if error:
+            yield event.plain_result(error)
+
+    # ---------- /下载歌曲、/下歌 ----------
+    @filter.command("下载歌曲", alias={"下歌"})
+    async def on_download_search(self, event: AstrMessageEvent):
+        if event.is_private_chat():
+            yield event.plain_result("歌曲文件下载目前只支持群聊哦")
+            return
+        if self.music.configuration_error:
+            yield event.plain_result(
+                f"下载服务配置无效：{self.music.configuration_error}，请联系管理员"
+            )
             return
 
-        songs = songs[:10]
-        search_result = self.music.format_search_result(songs)
-        prompt_message_id = None
-        if self._is_aiocqhttp_event(event):
-            try:
-                prompt_message_id = await self._send_aiocqhttp_message(
-                    event,
-                    [{"type": "text", "data": {"text": search_result}}],
-                )
-            except Exception as e:
-                logger.warning(f"直发点歌列表失败，将使用兼容路径: {e}")
-                yield event.plain_result(search_result)
-        else:
-            yield event.plain_result(search_result)
+        keyword = self._extract_keyword(
+            event.message_str,
+            prefixes=("/下载歌曲", "下载歌曲", "/下歌", "下歌"),
+        )
+        if not keyword:
+            yield event.plain_result(
+                "请告诉亚托莉歌名，例如：/下载歌曲 Grand Blue"
+            )
+            return
 
-        await self._set_pending_selection(event, songs, prompt_message_id)
-        event.stop_event()
+        error = await self._begin_selection(event, keyword, operation="download")
+        if error:
+            yield event.plain_result(error)
 
     # ========== LLM 工具函数 ==========
 

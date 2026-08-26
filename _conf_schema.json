@@ -23,5 +23,18 @@
             "hires"
         ],
         "default": "exhigh"
+    },
+    "download_quality": {
+        "description": "歌曲下载音质",
+        "hint": "下载文件使用的音质。standard 标准；higher 较高；exhigh 极高；lossless 无损；hires Hi-Res。高音质文件更大，上传耗时更长",
+        "type": "string",
+        "options": [
+            "standard",
+            "higher",
+            "exhigh",
+            "lossless",
+            "hires"
+        ],
+        "default": "lossless"
     }
 }
