@@ -985,7 +985,7 @@ class MusicPlugin(Star):
         prompt_message_id = await self._send_trackable_text(
             event,
             "请发送歌曲信息，格式为“歌名-作者”\n"
-            "例如：Grand Blue-湘南乃風\n发送 /取消 可退出上传",
+            "例如：皇后大道东-罗大佑\n发送 /取消 可退出上传",
         )
         if prompt_message_id is not None:
             session.message_ids.append(prompt_message_id)
