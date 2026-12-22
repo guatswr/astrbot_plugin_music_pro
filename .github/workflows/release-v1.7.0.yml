@@ -1,0 +1,28 @@
+name: Publish v1.7.0
+on:
+  push:
+    tags: ['v1.7.0']
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: github.repository == 'guatswr/astrbot_plugin_music_pro'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish plugin package and changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/zipball/$GITHUB_SHA" > source.zip
+          unzip -q source.zip -d source
+          cd source/*
+          grep -Fx "version: $GITHUB_REF_NAME" metadata.yaml
+          awk '/^## / {section++} section == 1 && !/^## /' CHANGELOG.md > ../notes.md
+          test -s ../notes.md
+          package="astrbot_plugin_music_pro-$GITHUB_REF_NAME.zip"
+          zip -qr "../$package" main.py core metadata.yaml _conf_schema.json requirements.txt README.md CHANGELOG.md LICENSE
+          gh release create "$GITHUB_REF_NAME" "../$package" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "v1.7.0 网易云卡片自动下载与音质回退" --notes-file ../notes.md

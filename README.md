@@ -18,11 +18,11 @@
 ## 安装
 
 ### 方式一
-https://github.com/onexb/astrbot_plugin_music_pro 安装
+在 AstrBot 中使用仓库地址 `https://github.com/guatswr/astrbot_plugin_music_pro` 安装。
 
 ### 方式二：压缩包上传安装
 
-1. 从 https://github.com/onexb/astrbot_plugin_music_pro 下载插件压缩包
+1. 从 [发布页](https://github.com/guatswr/astrbot_plugin_music_pro/releases) 下载插件压缩包
 2. 在 AstrBot 管理面板上传安装
 3. 重启 AstrBot
 
