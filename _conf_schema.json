@@ -11,6 +11,25 @@
         "type": "string",
         "default": ""
     },
+    "daily_music": {
+        "description": "每日推歌",
+        "hint": "每群添加一项，留空关闭。随机选择该群过去 30 天未推送的无损歌曲。",
+        "type": "template_list",
+        "default": [],
+        "templates": {
+            "group": {
+                "name": "群聊每日推歌",
+                "hint": "仅支持 aiocqhttp，重复群号仅第一条有效配置生效。",
+                "items": {
+                    "enabled": {"type": "bool", "description": "启用", "default": true},
+                    "platform_id": {"type": "string", "description": "AstrBot 机器人平台实例 ID（aiocqhttp）", "default": ""},
+                    "group_id": {"type": "string", "description": "QQ 群号", "default": ""},
+                    "playlist_id": {"type": "string", "description": "网易云歌单 ID（纯数字）", "default": ""},
+                    "time": {"type": "string", "description": "北京时间（HH:MM）", "default": "08:00"}
+                }
+            }
+        }
+    },
     "audio_quality": {
         "description": "播放音质",
         "hint": "standard 标准；higher 较高；exhigh 极高且兼容性最佳；lossless 无损；hires Hi-Res。音质越高，语音加载通常越慢",

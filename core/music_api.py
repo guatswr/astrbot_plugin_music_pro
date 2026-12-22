@@ -139,6 +139,25 @@ class MusicAPI:
             self._session = aiohttp.ClientSession()
         return self._session
 
+    async def playlist_ids(self, playlist_id: int) -> list[int]:
+        """Use trackIds because tracks may contain only the first page."""
+        data = await self._get_json(
+            self._api_url("playlist/detail"), params={"id": playlist_id}, use_auth=True
+        )
+        if not isinstance(data, dict) or data.get("code") != 200:
+            return []
+        playlist = data.get("playlist")
+        if not isinstance(playlist, dict):
+            return []
+        tracks = playlist.get("trackIds") or playlist.get("tracks")
+        if not isinstance(tracks, list):
+            return []
+        return list(dict.fromkeys(
+            item["id"] for item in tracks
+            if isinstance(item, dict) and type(item.get("id")) is int
+            and item["id"] > 0
+        ))
+
     async def search(self, keyword: str, limit: int = 10) -> list:
         url = self._api_url("search")
         params = {"keywords": keyword, "limit": limit}
@@ -345,7 +364,8 @@ class MusicAPI:
         return None
 
     async def get_download_source(
-        self, song_id: int, quality: str = DEFAULT_DOWNLOAD_QUALITY
+        self, song_id: int, quality: str = DEFAULT_DOWNLOAD_QUALITY,
+        *, lossless_only: bool = False,
     ) -> DownloadSource | None:
         """Compare complete sources, including silent downgrades from either API."""
         best = None
@@ -386,7 +406,7 @@ class MusicAPI:
                     size = None
                 if fmt == "flac" and level in (None, "lossless", "hires"):
                     return DownloadSource(url, ".flac", level or "lossless", size)
-                if fmt not in ("mp3", "aac", "m4a", "ogg"):
+                if lossless_only or fmt not in ("mp3", "aac", "m4a", "ogg"):
                     continue
                 rate = song.get("br")
                 if type(rate) is not int or not 0 < rate <= 320000:
@@ -403,7 +423,7 @@ class MusicAPI:
                     best_rate = rate
                     if rate >= AUDIO_QUALITY_BITRATES[level_request]:
                         return best
-            if best_rate >= min(AUDIO_QUALITY_BITRATES[level_request], 320000):
+            if lossless_only or best_rate >= min(AUDIO_QUALITY_BITRATES[level_request], 320000):
                 break
         return best
 

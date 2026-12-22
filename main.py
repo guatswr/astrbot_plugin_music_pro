@@ -1,11 +1,13 @@
 import asyncio
 import base64
 import json
+import random
 import re
 import tempfile
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -22,6 +24,7 @@ from .core.lyrics import format_lyrics_message, format_lyrics_nodes
 from .core.music_card import parse_music_card, parse_music_link
 from .core.card_signer import CardSigner
 from .core.local_library import LocalMusicLibrary
+from .core.daily import BEIJING, DailyHistory, DailyPlan, GroupTarget, parse_plans
 
 
 VOICE_LOADING_ESTIMATES = {
@@ -66,7 +69,7 @@ class LibraryUploadSession:
     processed_message_ids: set[str] = field(default_factory=set)
 
 
-@register("music_pro", "一只小白", "点歌插件Pro", "v1.10.5")
+@register("music_pro", "一只小白", "点歌插件Pro", "v1.11.0")
 class MusicPlugin(Star):
 
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -99,6 +102,79 @@ class MusicPlugin(Star):
         self._library_send_semaphore = asyncio.Semaphore(
             LIBRARY_SEND_CONCURRENCY
         )
+
+    async def initialize(self) -> None:
+        for plan in parse_plans(self.cfg.get("daily_music") or []):
+            self._start_background_task(self._daily_loop(plan), "每日推歌")
+
+    async def _daily_loop(self, plan: DailyPlan) -> None:
+        finished = None
+        while True:
+            now = datetime.now(BEIJING)
+            if plan.due(now) and finished != now.date():
+                try:
+                    if await asyncio.wait_for(self._push_daily(plan, now.date()), 300):
+                        finished = now.date()
+                except Exception as error:
+                    logger.warning(f"群 {plan.group_id} 每日推歌失败: {type(error).__name__}")
+            await asyncio.sleep(30)
+
+    async def _push_daily(self, plan: DailyPlan, today: date) -> bool:
+        """Retry temporary failures only until the greeting has been delivered."""
+        history = DailyHistory(self.library.root.parent, plan.group_id, today)
+        if history.today in history.entries:
+            return True
+        platform = self.context.get_platform_inst(plan.platform_id)
+        if not platform or platform.meta().name != "aiocqhttp":
+            logger.warning(f"群 {plan.group_id} 每日推歌未找到 aiocqhttp 实例")
+            return False
+        target = GroupTarget(platform.get_client(), plan.group_id)
+        tracks = await self.music.playlist_ids(plan.playlist_id)
+        if not tracks:
+            logger.warning(f"群 {plan.group_id} 每日推歌未读取到歌单歌曲")
+            return False
+        candidates = list(set(tracks).difference(history.entries.values()))
+        for sid in random.sample(candidates, min(10, len(candidates))):
+            source = await self.music.get_download_source(
+                sid, "lossless", lossless_only=True
+            )
+            if not source:
+                continue
+            metadata = await self.music.get_song_metadata(sid)
+            if not metadata:
+                continue
+            song = {"id": sid, "name": metadata[0], "artist": metadata[1]}
+            greeting = f"早上好，今日份的推歌是《{song['name']}》，祝今天一切顺利~"
+            await self._send_aiocqhttp_message(
+                target, [{"type": "text", "data": {"text": greeting}}]
+            )
+            try:
+                history.record(sid)
+            except OSError as error:
+                logger.error(f"每日推歌历史写入失败: {type(error).__name__}")
+            await self._send_daily_media(target, song, source)
+            return True
+        logger.warning(f"群 {plan.group_id} 今日未选到符合去重要求的无损歌曲")
+        return True
+
+    async def _send_daily_media(
+        self, target: GroupTarget, song: dict, source: DownloadSource
+    ) -> None:
+        await self._send_song_info(target, song, source)
+        try:
+            voice = await self.music.get_song_url(song["id"], "exhigh", allow_preview=False)
+            await self._send_aiocqhttp_message(
+                target, [{"type": "record", "data": {"file": voice or source.url}}]
+            )
+        except Exception as error:
+            logger.warning(f"每日推歌语音失败，继续上传文件: {type(error).__name__}")
+        filename = self._download_filename(song, source.url, extension=source.extension)
+        if not await self._send_aiocqhttp_download_file(
+            target, filename, source.url, source.size
+        ):
+            await self._send_aiocqhttp_message(
+                target, [{"type": "text", "data": {"text": source.url}}]
+            )
 
     async def terminate(self):
         timeout_tasks = list(self._selection_timeouts.values())
@@ -382,7 +458,9 @@ class MusicPlugin(Star):
             staging_path.unlink(missing_ok=True)
 
     @staticmethod
-    def _is_aiocqhttp_event(event: AstrMessageEvent) -> bool:
+    def _is_aiocqhttp_event(event: AstrMessageEvent | GroupTarget) -> bool:
+        if isinstance(event, GroupTarget):
+            return True
         try:
             from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
                 AiocqhttpMessageEvent,
@@ -422,7 +500,7 @@ class MusicPlugin(Star):
 
     async def _send_aiocqhttp_message(
         self,
-        event: AstrMessageEvent,
+        event: AstrMessageEvent | GroupTarget,
         message: list[dict],
     ) -> Any:
         payloads = {"message": message}
@@ -706,10 +784,11 @@ class MusicPlugin(Star):
         return None
 
     async def _send_song_info(
-        self, event: AstrMessageEvent, song: dict, source: DownloadSource | None = None
+        self, event: AstrMessageEvent | GroupTarget, song: dict,
+        source: DownloadSource | None = None,
     ) -> str:
         """Send the guide before media. Never make media depend on the guide."""
-        if not self.cfg.get("song_info_poster", True):
+        if not isinstance(event, GroupTarget) and not self.cfg.get("song_info_poster", True):
             return ""
         info = None
 
@@ -1038,10 +1117,13 @@ class MusicPlugin(Star):
         logger.warning(f"NapCat {stage} 异常: {type(error).__name__}, retcode={code}")
 
     async def _group_file_delivered(
-        self, event: AstrMessageEvent, filename: str, size: int, started: int
+        self, event: AstrMessageEvent | GroupTarget, filename: str, size: int, started: int
     ) -> bool:
         response = None
         try:
+            if isinstance(event, GroupTarget):
+                login = await asyncio.wait_for(event.bot.api.call_action("get_login_info"), 5)
+                event.self_id = str(login.get("data", login)["user_id"])
             response = await asyncio.wait_for(
                 event.bot.api.call_action(
                     "get_group_root_files", group_id=event.get_group_id()
@@ -1068,7 +1150,7 @@ class MusicPlugin(Star):
 
     async def _send_aiocqhttp_download_file(
         self,
-        event: AstrMessageEvent,
+        event: AstrMessageEvent | GroupTarget,
         filename: str,
         audio_url: str,
         size: int | None = None,
