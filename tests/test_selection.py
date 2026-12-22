@@ -16,6 +16,7 @@ from astrbot_plugin_music_pro.main import (
     PendingSelection,
 )
 from astrbot_plugin_music_pro.core.music_api import DownloadSource
+from astrbot_plugin_music_pro.core.song_info import SongInfo
 from astrbot_plugin_music_pro.core.local_library import LocalMusicLibrary
 
 
@@ -85,6 +86,7 @@ def test_card_upload_once_and_ignore_private_self_and_disabled():
         plugin = MusicPlugin(None, {"download_quality": "standard"})
         plugin._is_aiocqhttp_event = lambda event: True
         url = "https://cdn.example/track"
+        plugin._send_song_info = AsyncMock(return_value="")
         plugin.music.get_download_source = AsyncMock(return_value=DownloadSource(url, ".mp3", "exhigh"))
         music = {
             "jumpUrl": "https://y.music.163.com/m/song?id=123&userid=456",
@@ -104,6 +106,7 @@ def test_card_upload_once_and_ignore_private_self_and_disabled():
         await plugin.on_music_card(event)
         await plugin.on_music_card(event)
         await asyncio.gather(*plugin._background_tasks)
+        plugin._send_song_info.assert_awaited_once()
         plugin.music.get_download_source.assert_awaited_once_with(123, "lossless")
         assert [call.args[0] for call in action.await_args_list] == [
             "send_group_msg", "upload_group_file", "delete_msg"
@@ -268,6 +271,7 @@ def test_numeric_reply_routes_download_selection():
 def test_song_delivery_sends_card_and_voice():
     async def scenario():
         plugin = object.__new__(MusicPlugin)
+        plugin._send_song_info = AsyncMock(return_value="")
         plugin.music = SimpleNamespace(
             audio_quality="exhigh",
             get_song_url=AsyncMock(return_value="https://music.example/song.mp3"),
@@ -481,6 +485,7 @@ def test_download_filename_uses_song_artist_and_audio_extension():
 def test_download_flow_sends_card_file_and_recalls_messages():
     async def scenario():
         plugin = object.__new__(MusicPlugin)
+        plugin._send_song_info = AsyncMock(return_value="")
         audio_url = "https://music.example/audio/track.flac?token=secret"
         plugin.music = SimpleNamespace(
             download_quality="lossless",
@@ -503,6 +508,9 @@ def test_download_flow_sends_card_file_and_recalls_messages():
             cleanup_message_ids=(101, 202),
         )
 
+        plugin._send_song_info.assert_awaited_once_with(
+            event, song, plugin.music.get_download_source.return_value
+        )
         plugin.music.get_download_source.assert_awaited_once_with(1, "lossless")
         plugin._send_card.assert_awaited_once_with(
             event,
@@ -530,6 +538,7 @@ def test_download_flow_sends_card_file_and_recalls_messages():
 def test_aiocq_download_delegates_remote_url_to_napcat():
     async def scenario():
         plugin = object.__new__(MusicPlugin)
+        plugin._send_song_info = AsyncMock(return_value="")
         audio_url = "https://music.example/audio/track.flac?token=secret"
         plugin.music = SimpleNamespace(
             download_quality="lossless",
@@ -933,3 +942,68 @@ def test_library_song_uses_stored_file_and_cleans_messages():
         assert event.stopped
 
     asyncio.run(scenario())
+
+def test_poster_precedes_music_and_failures_do_not_block_voice():
+    async def run():
+        plugin = MusicPlugin(None, {})
+        plugin._is_aiocqhttp_event = lambda event: True
+        song = {"id": 1, "name": "Song", "artist": "Artist"}
+        info = SongInfo(1, "Song", "Artist", cover="https://p1.music.126.net/a.jpg")
+        plugin.music.get_song_url = AsyncMock(return_value="https://cdn.example/1")
+        plugin.music.get_cover = AsyncMock(return_value="")
+        plugin.music.get_song_info = AsyncMock(return_value=(info, b""))
+        plugin._send_card = AsyncMock(return_value=False)
+        plugin._send_voice = AsyncMock(return_value=True)
+        event = FakeEvent()
+        plugin._send_aiocqhttp_message = AsyncMock(side_effect=RuntimeError())
+        await plugin._send_song(event, song)
+        segment = plugin._send_aiocqhttp_message.await_args.args[1][0]
+        assert segment["type"] == "image"
+        assert segment["data"]["file"].startswith("base64://iVBOR")
+        plugin._send_card.assert_awaited_once_with(event, song, "https://cdn.example/1", info.cover)
+        plugin.music.get_cover.assert_not_awaited()
+        plugin._send_voice.assert_awaited_once()
+        plugin.cfg["song_info_poster"] = False
+        await plugin._send_song(FakeEvent(), song)
+        plugin.music.get_song_info.assert_awaited_once()
+        assert plugin._send_voice.await_count == 2
+        await plugin.terminate()
+
+    asyncio.run(run())
+
+
+def test_download_poster_shows_selected_quality_and_precedes_file():
+    async def run():
+        plugin = MusicPlugin(None, {})
+        plugin._is_aiocqhttp_event = lambda event: True
+        source = DownloadSource("https://cdn.example/song", ".mp3", "exhigh", 1048576)
+        info = SongInfo(1, "Song", "Artist", cover="https://p1.music.126.net/a.jpg")
+        plugin.music.get_download_source = AsyncMock(return_value=source)
+        plugin.music.get_song_info = AsyncMock(return_value=(info, b""))
+        stages = []
+
+        async def send(event, chain):
+            stages.append(chain[0]["type"])
+
+        async def card(*args):
+            stages.append("card")
+
+        async def upload(*args):
+            stages.append("file")
+            return True
+
+        plugin._send_aiocqhttp_message = send
+        plugin._send_card = card
+        plugin._send_aiocqhttp_download_file = upload
+        with patch(
+            "astrbot_plugin_music_pro.core.song_poster.render_poster",
+            return_value=b"image"
+        ) as render:
+            await plugin._send_download(
+                FakeEvent(), {"id": 1, "name": "Song", "artist": "Artist"}
+            )
+            render.assert_called_once_with(info, b"", "极高音质   ·   MP3   ·   1.0 MiB")
+        assert stages == ["image", "card", "text", "file"]
+        await plugin.terminate()
+
+    asyncio.run(run())

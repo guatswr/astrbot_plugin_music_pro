@@ -24,6 +24,12 @@
         ],
         "default": "exhigh"
     },
+    "song_info_poster": {
+        "description": "发送听歌手册",
+        "hint": "在网易云点歌、手动下歌和卡片自动下载前发送一张歌曲科普图，缺失的信息会自动省略",
+        "type": "bool",
+        "default": true
+    },
     "auto_download_music_card": {
         "description": "自动下载网易云音乐卡片",
         "hint": "在 aiocqhttp 群聊中收到网易云单曲卡片时，自动上传歌曲群文件，优先无损，无损不可用时选择最高可用音质",

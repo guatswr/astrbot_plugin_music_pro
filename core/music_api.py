@@ -1,4 +1,5 @@
 import asyncio
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -7,6 +8,7 @@ from urllib.parse import urlsplit
 import aiohttp
 from astrbot.api import logger
 
+from .song_info import SongInfo, lyric_types, parse_song_info
 
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=12, connect=4)
 DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(total=300, connect=10, sock_read=60)
@@ -64,6 +66,8 @@ class MusicAPI:
             normalized_download_quality = DEFAULT_DOWNLOAD_QUALITY
         self.download_quality = normalized_download_quality
         self._session = None
+        self._info_cache: dict[int, tuple[float, SongInfo, bytes]] = {}
+        self._info_slots = asyncio.Semaphore(2)
 
     @property
     def configuration_error(self) -> str:
@@ -164,6 +168,72 @@ class MusicAPI:
                 "cover": "",
             })
         return songs
+
+    async def _album_art(self, url: str) -> bytes:
+        """Fetch a small NetEase thumbnail without forwarding login headers."""
+        if not url:
+            return b""
+        session = await self._get_session()
+        try:
+            async with session.get(
+                url, params={"param": "480y480"}, allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=1.5),
+            ) as response:
+                if response.status == 200:
+                    buf = bytearray()
+                    async for chunk in response.content.iter_chunked(32768):
+                        if len(buf) + len(chunk) > 512 * 1024:
+                            return b""
+                        buf.extend(chunk)
+                    return bytes(buf)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            pass
+        return b""
+
+    async def get_song_info(self, song_id: int) -> tuple[SongInfo | None, bytes]:
+        """Fetch public metadata concurrently and cache only normalized facts."""
+        async with self._info_slots:
+            cached = self._info_cache.get(song_id)
+            if cached and cached[0] > time.monotonic():
+                return cached[1], cached[2]
+
+            async def fetch(path: str) -> dict:
+                params = {"ids" if path == "song/detail" else "id": song_id}
+                if path == "comment/music":
+                    params["limit"] = 1
+                try:
+                    result = await asyncio.wait_for(
+                        self._get_json(self._api_url(path), params=params), 1.8
+                    )
+                except asyncio.TimeoutError:
+                    return {}
+                if not isinstance(result, dict) or result.get("code", 200) != 200:
+                    return {}
+                return result
+
+            async def lyrics() -> dict:
+                result = await fetch("lyric/new")
+                if result.get("nolyric") or lyric_types(result):
+                    return result
+                return await fetch("lyric")
+
+            paths = (
+                "song/detail", "song/wiki/summary", "song/wiki/info",
+                "song/creators", "comment/music", "song/chorus", "lyric/new",
+            )
+            values = await asyncio.gather(
+                *(lyrics() if p == "lyric/new" else fetch(p) for p in paths),
+                return_exceptions=True,
+            )
+            info = parse_song_info(song_id, dict(zip(paths, values)))
+            if not info:
+                return None, b""
+            art = await self._album_art(info.cover)
+            if song_id not in self._info_cache and len(self._info_cache) >= 24:
+                self._info_cache.pop(next(iter(self._info_cache)))
+            ttl = 1800 if info.genre and info.bpm else 90
+            self._info_cache[song_id] = (time.monotonic() + ttl, info, art)
+            return info, art
 
     async def get_cover(self, song_id: int) -> str:
         """通过 meting API 获取封面真实地址"""
@@ -414,5 +484,6 @@ class MusicAPI:
         return "\n".join(lines)
 
     async def close(self):
+        self._info_cache.clear()
         if self._session and not self._session.closed:
             await self._session.close()

@@ -17,7 +17,7 @@ from astrbot.api.message_components import File, Plain
 from astrbot.core.message.components import Record
 from astrbot.core.config.astrbot_config import AstrBotConfig
 
-from .core.music_api import DOWNLOAD_LEVELS, DownloadTooLargeError, MusicAPI
+from .core.music_api import DOWNLOAD_LEVELS, DownloadSource, DownloadTooLargeError, MusicAPI
 from .core.music_card import parse_music_card
 from .core.card_signer import CardSigner
 from .core.local_library import LocalMusicLibrary
@@ -63,7 +63,7 @@ class LibraryUploadSession:
     processed_message_ids: set[str] = field(default_factory=set)
 
 
-@register("music_pro", "一只小白", "点歌插件Pro", "v1.7.1")
+@register("music_pro", "一只小白", "点歌插件Pro", "v1.8.0")
 class MusicPlugin(Star):
 
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -700,6 +700,45 @@ class MusicPlugin(Star):
             logger.warning(f"发送歌曲下载提示失败: {type(e).__name__}")
         return None
 
+    async def _send_song_info(
+        self, event: AstrMessageEvent, song: dict, source: DownloadSource | None = None
+    ) -> str:
+        """Send the guide before media. Never make media depend on the guide."""
+        if not self.cfg.get("song_info_poster", True):
+            return ""
+        info = None
+
+        async def send() -> None:
+            nonlocal info
+            from .core.song_poster import render_poster
+
+            info, art = await self.music.get_song_info(int(song["id"]))
+            if not info:
+                return
+            audio = ""
+            if source:
+                quality = QUALITY_DISPLAY_NAMES.get(source.quality, source.quality)
+                fmt = source.extension.lstrip(".").upper()
+                audio = quality if quality == fmt else f"{quality}   ·   {fmt}"
+                if source.size:
+                    audio += f"   ·   {source.size / 1048576:.1f} MiB"
+            png = await asyncio.to_thread(render_poster, info, art, audio)
+            if self._is_aiocqhttp_event(event):
+                encoded = base64.b64encode(png).decode("ascii")
+                await self._send_aiocqhttp_message(
+                    event, [{"type": "image", "data": {"file": "base64://" + encoded}}]
+                )
+            else:
+                from astrbot.api.message_components import Image
+
+                await event.send(event.chain_result([Image.fromBytes(png)]))
+
+        try:
+            await asyncio.wait_for(send(), timeout=5)
+        except Exception as error:
+            logger.warning(f"跳过听歌手册，继续发送歌曲: {type(error).__name__}")
+        return info.cover if info else ""
+
     async def _send_card(
         self,
         event: AstrMessageEvent,
@@ -795,8 +834,8 @@ class MusicPlugin(Star):
             event.stop_event()
             return
 
-        # 通过 meting API 获取封面
-        cover = await self.music.get_cover(song["id"])
+        cover = await self._send_song_info(event, song)
+        cover = cover or await self.music.get_cover(song["id"])
 
         # aiocqhttp 会先发送卡片，但无论卡片是否成功都继续发送语音。
         card_sent = await self._send_card(event, song, audio, cover)
@@ -951,7 +990,8 @@ class MusicPlugin(Star):
             return
 
         audio = source.url
-        cover = await self.music.get_cover(song["id"])
+        cover = await self._send_song_info(event, song, source)
+        cover = cover or await self.music.get_cover(song["id"])
         await self._send_card(event, song, audio, cover)
         await self._recall_messages(event, *cleanup_message_ids)
 
@@ -1101,6 +1141,7 @@ class MusicPlugin(Star):
             if not source:
                 await event.send(event.plain_result("未获取到完整音源，已跳过下载。"))
                 return
+            await self._send_song_info(event, song, source)
             filename = self._download_filename(song, source.url, extension=source.extension)
             title = " ".join(song["name"].split())[:100]
             if title == "网易云音乐":
@@ -1409,7 +1450,8 @@ class MusicPlugin(Star):
         if not audio:
             return f"呜……亚托莉暂时找不到《{song['name']}》的音源"
 
-        cover = await self.music.get_cover(song["id"])
+        cover = await self._send_song_info(event, song)
+        cover = cover or await self.music.get_cover(song["id"])
         card_sent = await self._send_card(event, song, audio, cover)
         loading_message_id = None
         if card_sent:
