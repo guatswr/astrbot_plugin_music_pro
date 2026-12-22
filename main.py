@@ -3,6 +3,7 @@ import base64
 import json
 import re
 import tempfile
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from astrbot.core.message.components import Record
 from astrbot.core.config.astrbot_config import AstrBotConfig
 
 from .core.music_api import DownloadTooLargeError, MusicAPI
+from .core.music_card import parse_music_card
 from .core.card_signer import CardSigner
 from .core.local_library import LocalMusicLibrary
 
@@ -85,6 +87,8 @@ class MusicPlugin(Star):
         self._selection_timeouts: dict[str, asyncio.Task] = {}
         self._library_uploads: dict[str, LibraryUploadSession] = {}
         self._background_tasks: set[asyncio.Task] = set()
+        self._recent_cards: deque[tuple[str, str, str]] = deque(maxlen=256)
+        self._card_slots = asyncio.Semaphore(2)
         self._library_voice_locks: dict[str, asyncio.Lock] = {}
         self._library_send_semaphore = asyncio.Semaphore(
             LIBRARY_SEND_CONCURRENCY
@@ -818,8 +822,8 @@ class MusicPlugin(Star):
         event.stop_event()
 
     @staticmethod
-    def _download_filename(song: dict, audio_url: str) -> str:
-        extension = Path(urlsplit(audio_url).path).suffix.lower()
+    def _download_filename(song: dict, audio_url: str, *, extension: str = "") -> str:
+        extension = extension or Path(urlsplit(audio_url).path).suffix.lower()
         if extension not in {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".wav"}:
             extension = ".mp3"
         stem = f"{song.get('name', '')}-{song.get('artist', '')}"
@@ -869,7 +873,7 @@ class MusicPlugin(Star):
             self._ensure_onebot_success(response, "upload_group_file")
             return True
         except Exception as e:
-            logger.warning(f"NapCat 直链群文件上传失败，将尝试文件消息: {e}")
+            logger.warning(f"NapCat 群文件上传失败，将尝试文件消息: {type(e).__name__}")
         try:
             await self._send_aiocqhttp_message(
                 event,
@@ -880,7 +884,7 @@ class MusicPlugin(Star):
             )
             return True
         except Exception as e:
-            logger.warning(f"NapCat 直链文件消息发送失败: {e}")
+            logger.warning(f"NapCat 直链文件消息发送失败: {type(e).__name__}")
             return False
 
     async def _send_download(
@@ -1007,6 +1011,61 @@ class MusicPlugin(Star):
         return None
 
     # ---------- 曲库上传会话 ----------
+    @staticmethod
+    def _shared_song(event: AstrMessageEvent) -> dict | None:
+        raw = getattr(event.message_obj, "raw_message", None)
+        segments = (
+            raw.get("message") if hasattr(raw, "get") else getattr(raw, "message", None)
+        )
+        if isinstance(segments, list):
+            for segment in segments:
+                if not isinstance(segment, dict):
+                    continue
+                kind, data = segment.get("type"), segment.get("data")
+                if kind == "json" and isinstance(data, dict):
+                    data = data.get("data")
+                song = parse_music_card(kind, data)
+                if song:
+                    return song
+        for component in event.get_messages() or []:
+            kind = getattr(component, "type", None)
+            if getattr(kind, "value", kind) == "json":
+                song = parse_music_card("json", getattr(component, "data", None))
+                if song:
+                    return song
+        return None
+
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=900)
+    async def on_music_card(self, event: AstrMessageEvent) -> None:
+        if (
+            not self.cfg.get("auto_download_music_card", True)
+            or not self._is_aiocqhttp_event(event)
+            or not event.get_group_id()
+            or str(event.get_sender_id()) == str(event.get_self_id())
+        ):
+            return
+        song = self._shared_song(event)
+        if not song:
+            return
+        message_id = self._event_message_id(event)
+        if message_id:
+            key = (event.get_platform_id(), event.get_group_id(), str(message_id))
+            if key in self._recent_cards:
+                return
+            self._recent_cards.append(key)
+        self._start_background_task(self._upload_card_song(event, song), "卡片歌曲下载")
+
+    async def _upload_card_song(self, event: AstrMessageEvent, song: dict) -> None:
+        async with self._card_slots:
+            source = await self.music.get_card_audio(song["id"])
+            if not source:
+                await event.send(event.plain_result("未获取到完整音源，已跳过下载。"))
+                return
+            audio, extension = source
+            filename = self._download_filename(song, audio, extension=extension)
+            if not await self._send_aiocqhttp_download_file(event, filename, audio):
+                await event.send(event.plain_result("歌曲文件上传失败，请检查群文件权限和容量。"))
+
     @filter.event_message_type(filter.EventMessageType.ALL, priority=1100)
     async def on_library_upload_input(self, event: AstrMessageEvent):
         key = self._selection_key(event)

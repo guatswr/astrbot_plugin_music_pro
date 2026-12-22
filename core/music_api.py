@@ -1,3 +1,4 @@
+from collections.abc import AsyncIterator
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -174,30 +175,18 @@ class MusicAPI:
             logger.warning(f"获取封面失败: {type(e).__name__}: {e}")
         return ""
 
-    async def get_song_url(
-        self,
-        song_id: int,
-        quality: str | None = None,
-        allow_preview: bool = True,
-    ) -> str:
-        """优先获取非试听的高音质播放地址，并兼容旧版接口。"""
-        selected_quality = str(quality or self.audio_quality).strip().lower()
-        if selected_quality not in AUDIO_QUALITY_BITRATES:
-            logger.warning(
-                f"不支持的临时音质 {quality!r}，将使用 {self.audio_quality}"
-            )
-            selected_quality = self.audio_quality
+    async def _song_sources(self, song_id: int, quality: str) -> AsyncIterator[dict]:
+        """Try both API versions, retaining metadata for quality selection."""
         requests = (
             (
                 "song/url/v1",
-                {"id": song_id, "level": selected_quality},
+                {"id": song_id, "level": quality},
             ),
             (
                 "song/url",
-                {"id": song_id, "br": AUDIO_QUALITY_BITRATES[selected_quality]},
+                {"id": song_id, "br": AUDIO_QUALITY_BITRATES[quality]},
             ),
         )
-        preview_url = ""
 
         for path, params in requests:
             data = await self._get_json(
@@ -219,6 +208,61 @@ class MusicAPI:
             audio_url = song.get("url", "") or ""
             if not self._is_http_url(audio_url):
                 continue
+            yield song
+
+    async def get_card_audio(self, song_id: int) -> tuple[str, str] | None:
+        """Prefer FLAC, then compare actual bitrates across silent downgrades."""
+        best = None
+        best_rate = -1
+        for quality in ("lossless", "exhigh", "higher", "standard"):
+            async for song in self._song_sources(song_id, quality):
+                if str(song.get("id")) != str(song_id) or song.get("freeTrialInfo") is not None:
+                    continue
+                url = song["url"]
+                suffix = Path(urlsplit(url).path).suffix.lower()
+                formats = {
+                    str(song[key]).lower()
+                    for key in ("type", "encodeType")
+                    if song.get(key)
+                }
+                if suffix in (".flac", ".mp3", ".aac", ".m4a", ".ogg", ".wav"):
+                    formats.add(suffix[1:])
+                if len(formats) != 1:
+                    continue
+                fmt = formats.pop()
+                level = song.get("level")
+                if fmt == "flac" and level in (None, "lossless", "hires"):
+                    return url, ".flac"
+                if fmt not in ("mp3", "aac", "m4a", "ogg"):
+                    continue
+                rate = song.get("br")
+                if type(rate) is not int or rate <= 0:
+                    rate = AUDIO_QUALITY_BITRATES.get(str(level), 0)
+                    if rate > AUDIO_QUALITY_BITRATES["exhigh"]:
+                        rate = 0
+                if rate > best_rate:
+                    best = url, "." + fmt
+                    best_rate = rate
+            if best_rate >= AUDIO_QUALITY_BITRATES["exhigh"]:
+                break
+        return best
+
+    async def get_song_url(
+        self,
+        song_id: int,
+        quality: str | None = None,
+        allow_preview: bool = True,
+    ) -> str:
+        """优先获取非试听的高音质播放地址，并兼容旧版接口。"""
+        selected_quality = str(quality or self.audio_quality).strip().lower()
+        if selected_quality not in AUDIO_QUALITY_BITRATES:
+            logger.warning(
+                f"不支持的临时音质 {quality!r}，将使用 {self.audio_quality}"
+            )
+            selected_quality = self.audio_quality
+        preview_url = ""
+        async for song in self._song_sources(song_id, selected_quality):
+            audio_url = song["url"]
             if not song.get("freeTrialInfo"):
                 return audio_url
             if not preview_url:

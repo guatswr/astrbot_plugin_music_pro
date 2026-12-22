@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,6 +45,9 @@ class FakeEvent:
     def get_sender_id(self):
         return self.sender
 
+    def get_self_id(self):
+        return "bot"
+
     def get_group_id(self):
         return self.group
 
@@ -73,6 +77,58 @@ def make_plugin():
     plugin._send_song = AsyncMock()
     plugin._send_download = AsyncMock()
     return plugin
+
+
+def test_card_upload_once_and_ignore_private_self_and_disabled():
+    async def run():
+        plugin = MusicPlugin(None, {"download_quality": "standard"})
+        plugin._is_aiocqhttp_event = lambda event: True
+        url = "https://cdn.example/track"
+        plugin.music.get_card_audio = AsyncMock(return_value=(url, ".mp3"))
+        music = {
+            "jumpUrl": "https://y.music.163.com/m/song?id=123&userid=456",
+            "title": "A/B", "desc": "Singer", "musicUrl": "https://ignored.example/",
+        }
+        card = json.dumps({"meta": {"music": music}})
+        raw = {"message": [{"type": "json", "data": {"data": card}}]}
+        event = FakeEvent(raw_message=raw)
+        action = AsyncMock(return_value={"retcode": 0})
+        event.bot = SimpleNamespace(api=SimpleNamespace(call_action=action))
+        await plugin.on_music_card(FakeEvent(group="", raw_message=raw))
+        await plugin.on_music_card(FakeEvent(sender="bot", raw_message=raw))
+        plugin.cfg["auto_download_music_card"] = False
+        await plugin.on_music_card(event)
+        assert not plugin._background_tasks
+        plugin.cfg["auto_download_music_card"] = True
+        await plugin.on_music_card(event)
+        await plugin.on_music_card(event)
+        await asyncio.gather(*plugin._background_tasks)
+        plugin.music.get_card_audio.assert_awaited_once_with(123)
+        action.assert_awaited_once_with(
+            "upload_group_file", group_id="group", file=url, name="A_B-Singer.mp3"
+        )
+        assert not event.sent
+        await plugin.terminate()
+
+    asyncio.run(run())
+
+
+def test_native_card_without_full_audio_does_not_upload():
+    async def run():
+        plugin = MusicPlugin(None, {})
+        plugin._is_aiocqhttp_event = lambda event: True
+        plugin.music.get_card_audio = AsyncMock(return_value=None)
+        plugin._send_aiocqhttp_download_file = AsyncMock()
+        event = FakeEvent(raw_message={"message": [
+            {"type": "music", "data": {"type": "163", "id": "44"}}
+        ]})
+        await plugin.on_music_card(event)
+        await asyncio.gather(*plugin._background_tasks)
+        assert "完整音源" in event.sent[0]
+        plugin._send_aiocqhttp_download_file.assert_not_awaited()
+        await plugin.terminate()
+
+    asyncio.run(run())
 
 
 def test_plugin_injects_configured_audio_quality():
