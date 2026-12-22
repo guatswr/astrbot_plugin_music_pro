@@ -11,6 +11,7 @@ PARTIAL_MESSAGE_LIMIT = 500
 FULL_MESSAGE_LIMIT = 1500
 FULL_MAX_LINES = 200
 NODE_LINES = 6
+NODE_CHAR_LIMIT = 450
 
 _TIMESTAMP = re.compile(r"\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]")
 _METADATA_TAG = re.compile(r"^\[[A-Za-z][A-Za-z0-9_-]*:[^\]]*\]")
@@ -194,9 +195,20 @@ def format_lyrics_nodes(
             parts.append(_clip(line.translation))
         blocks.append("\n".join(parts))
     per_node = max(1, per_node)
-    nodes = [
-        "\n".join(blocks[i:i + per_node]) for i in range(0, len(blocks), per_node)
-    ]
+    nodes: list[str] = []
+    current: list[str] = []
+    current_len = 0
+    for block in blocks:
+        if current and (
+            len(current) >= per_node or current_len + len(block) + 1 > NODE_CHAR_LIMIT
+        ):
+            nodes.append("\n".join(current))
+            current = []
+            current_len = 0
+        current.append(block)
+        current_len += len(block) + (1 if len(current) > 1 else 0)
+    if current:
+        nodes.append("\n".join(current))
     if len(lyrics.lines) > line_cap:
         nodes[-1] += "\n……"
     header = f"《{_clip(' '.join(str(title).split()), TITLE_CHAR_LIMIT)}》· 歌词"

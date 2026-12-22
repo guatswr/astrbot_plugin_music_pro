@@ -66,7 +66,7 @@ class LibraryUploadSession:
     processed_message_ids: set[str] = field(default_factory=set)
 
 
-@register("music_pro", "一只小白", "点歌插件Pro", "v1.10.2")
+@register("music_pro", "一只小白", "点歌插件Pro", "v1.10.3")
 class MusicPlugin(Star):
 
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -781,25 +781,53 @@ class MusicPlugin(Star):
         self, event: AstrMessageEvent, texts: list[str]
     ) -> None:
         """Send lyric chunks as one merged-forward message in the same group."""
-        self_id = str(event.get_self_id())
-        user_id = int(self_id) if self_id.isdigit() else self_id
+        self_id = str(event.get_self_id() or "").strip()
+        uin = self_id if self_id.isdigit() else "10000"
+        raw_group_id = event.get_group_id()
+        group_id = (
+            int(str(raw_group_id))
+            if str(raw_group_id).isdigit()
+            else raw_group_id
+        )
         nodes = [
             {
                 "type": "node",
                 "data": {
-                    "user_id": user_id,
+                    "uin": uin,
+                    "name": "亚托莉",
+                    "user_id": uin,
                     "nickname": "亚托莉",
                     "content": [{"type": "text", "data": {"text": text}}],
                 },
             }
             for text in texts
         ]
-        response = await event.bot.api.call_action(
-            "send_group_forward_msg",
-            group_id=event.get_group_id(),
-            messages=nodes,
-        )
-        self._ensure_onebot_success(response, "send_group_forward_msg")
+        try:
+            response = await event.bot.api.call_action(
+                "send_group_forward_msg",
+                group_id=group_id,
+                messages=nodes,
+            )
+            self._ensure_onebot_success(response, "send_group_forward_msg")
+            return
+        except Exception as direct_error:
+            logger.warning(
+                f"send_group_forward_msg 失败，尝试 AstrBot Nodes 合并转发: {direct_error}"
+            )
+            try:
+                from astrbot.api.message_components import Node, Nodes
+
+                forward_nodes = Nodes(
+                    [
+                        Node(uin=uin, name="亚托莉", content=[Plain(text)])
+                        for text in texts
+                    ]
+                )
+                await event.send(event.chain_result([forward_nodes]))
+                return
+            except Exception as nodes_error:
+                logger.warning(f"AstrBot Nodes 合并转发失败: {nodes_error}")
+                raise direct_error from nodes_error
 
     async def _deliver_lyrics(
         self, event: AstrMessageEvent, song_id: int, title: str
@@ -828,7 +856,7 @@ class MusicPlugin(Star):
                     await self._send_lyrics_forward(event, nodes)
                     return
                 except Exception as error:
-                    logger.warning(f"歌词合并转发失败，改发单条消息: {type(error).__name__}")
+                    logger.warning(f"歌词合并转发失败，改发单条消息: {type(error).__name__}: {error}")
             text = format_lyrics_message(title, song_id, lyrics, **options)
             if text:
                 await self._send_trackable_text(event, text)

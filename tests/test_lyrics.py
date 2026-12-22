@@ -306,12 +306,18 @@ def test_nodes_split_every_few_lines_and_keep_link_last():
     assert len(partial) == 1 and partial[0].count("line") == 4
     assert "……" in partial[0]
 
+    long_body = "\n".join(f"[00:{i:02}.00]{'a' * 95}" for i in range(10))
+    long_nodes = format_lyrics_nodes(
+        "Song", 7, parse_lyrics({"code": 200, "lrc": {"lyric": long_body}}), full=True
+    )
+    assert len(long_nodes) >= 3
+
 
 def test_forward_payload_goes_to_same_group_and_failure_falls_back():
     async def run():
         plugin = lyric_plugin()
         del plugin._send_lyrics_forward  # use the real method
-        event = FakeEvent(group="group")
+        event = FakeEvent(group="123456")
         event.get_self_id = lambda: "10001"
         action = AsyncMock(return_value={"status": "ok", "retcode": 0})
         event.bot = SimpleNamespace(api=SimpleNamespace(call_action=action))
@@ -319,14 +325,18 @@ def test_forward_payload_goes_to_same_group_and_failure_falls_back():
         await settle(plugin)
         action.assert_awaited_once()
         assert action.await_args.args[0] == "send_group_forward_msg"
-        assert action.await_args.kwargs["group_id"] == "group"
+        assert action.await_args.kwargs["group_id"] == 123456
         node = action.await_args.kwargs["messages"][0]
-        assert node["type"] == "node" and node["data"]["user_id"] == 10001
+        assert node["type"] == "node"
+        assert node["data"]["uin"] == "10001"
+        assert node["data"]["name"] == "亚托莉"
+        assert node["data"]["user_id"] == "10001"
+        assert node["data"]["nickname"] == "亚托莉"
         assert node["data"]["content"][0]["data"]["text"].startswith("《Song》· 歌词")
         plugin._send_trackable_text.assert_not_awaited()
 
         action.side_effect = RuntimeError("nope")
-        event2 = FakeEvent(group="group", message_id=303)
+        event2 = FakeEvent(group="123456", message_id=303)
         event2.get_self_id = lambda: "10001"
         event2.bot = event.bot
         plugin._schedule_lyrics(event2, dict(SONG))
