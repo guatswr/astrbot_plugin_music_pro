@@ -149,8 +149,8 @@ def test_full_text_is_still_one_bounded_message():
 
 
 # ---------- plugin delivery ----------
-def lyric_plugin(groups=("group",)):
-    plugin = MusicPlugin(None, {"lyrics_groups": list(groups)})
+def lyric_plugin():
+    plugin = MusicPlugin(None, {})
     plugin.music.get_lyrics = AsyncMock(return_value=parse_lyrics(NEW))
     plugin._send_trackable_text = AsyncMock()
     plugin._send_song_info = AsyncMock(return_value="")
@@ -216,22 +216,19 @@ def test_failed_delivery_does_not_trigger():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(
-    ("groups", "group"),
-    [(("group",), ""), ((), "group"), (("other",), "group")],
-    ids=["private", "disabled-by-default", "unlisted-group"],
-)
-def test_private_and_unauthorised_groups_get_nothing(groups, group):
+def test_private_chat_gets_nothing_and_any_group_gets_lyrics():
     async def run():
-        plugin = lyric_plugin(groups)
+        plugin = lyric_plugin()
         plugin._send_voice = AsyncMock(return_value=True)
         plugin._send_aiocqhttp_download_file = AsyncMock(return_value=True)
-        event = FakeEvent(group=group)
-        await plugin._send_song(event, dict(SONG))
-        await plugin._send_download(event, dict(SONG))
+        private = FakeEvent(group="")
+        await plugin._send_song(private, dict(SONG))
+        await plugin._send_download(private, dict(SONG))
         assert not plugin._background_tasks
         plugin.music.get_lyrics.assert_not_awaited()
-        plugin._send_trackable_text.assert_not_awaited()
+        await plugin._send_song(FakeEvent(group="any-group"), dict(SONG))
+        await settle(plugin)
+        plugin._send_trackable_text.assert_awaited_once()
         await plugin.terminate()
 
     asyncio.run(run())
@@ -278,14 +275,14 @@ def test_lyric_problems_are_silent(failure):
     asyncio.run(run())
 
 
-def test_config_schema_defaults_keep_lyrics_off():
+def test_config_schema_has_no_group_whitelist():
     import json
     from pathlib import Path
 
     schema = json.loads(
         (Path(__file__).resolve().parents[1] / "_conf_schema.json").read_text("utf-8")
     )
-    assert schema["lyrics_groups"]["default"] == []
+    assert "lyrics_groups" not in schema
     assert schema["lyrics_full_text"]["default"] is False
     assert schema["lyrics_romaji"]["default"] is False
     assert schema["lyrics_max_lines"]["default"] == 4

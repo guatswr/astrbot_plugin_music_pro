@@ -66,7 +66,7 @@ class LibraryUploadSession:
     processed_message_ids: set[str] = field(default_factory=set)
 
 
-@register("music_pro", "一只小白", "点歌插件Pro", "v1.9.0")
+@register("music_pro", "一只小白", "点歌插件Pro", "v1.9.1")
 class MusicPlugin(Star):
 
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -746,17 +746,9 @@ class MusicPlugin(Star):
 
     def _lyrics_allowed(self, event: AstrMessageEvent, song: dict) -> bool:
         """Lyrics are opt-in per group and never sent to private chats."""
-        cfg = getattr(self, "cfg", None)
-        if cfg is None or song.get("source") == "library":
+        if song.get("source") == "library" or event.is_private_chat():
             return False
-        groups = cfg.get("lyrics_groups") or []
-        if isinstance(groups, (str, int)):
-            groups = [groups]
-        allowed = {str(group).strip() for group in groups if str(group).strip()}
-        if not allowed or event.is_private_chat():
-            return False
-        group_id = event.get_group_id()
-        return bool(group_id) and str(group_id) in allowed
+        return bool(event.get_group_id())
 
     def _schedule_lyrics(self, event: AstrMessageEvent, song: dict) -> None:
         """Queue one lyric message for a delivered song; never raises."""

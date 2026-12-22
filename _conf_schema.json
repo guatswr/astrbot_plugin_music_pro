@@ -49,15 +49,6 @@
         ],
         "default": "lossless"
     },
-    "lyrics_groups": {
-        "description": "歌词消息群白名单",
-        "hint": "填写允许在点歌或下歌成功后追加歌词消息的 QQ 群号，每行一个。留空表示关闭；私聊不会发送",
-        "type": "list",
-        "items": {
-            "type": "string"
-        },
-        "default": []
-    },
     "lyrics_max_lines": {
         "description": "歌词消息行数",
         "hint": "未开启全文时，每次最多发送的原文行数（1-10），有同时间轴译文时一并附上",
