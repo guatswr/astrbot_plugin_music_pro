@@ -3,6 +3,7 @@
 import re
 from bisect import bisect_left
 from dataclasses import dataclass
+from math import ceil
 
 ALIGN_TOLERANCE_MS = 200
 LINE_CHAR_LIMIT = 100
@@ -11,6 +12,7 @@ PARTIAL_MESSAGE_LIMIT = 500
 FULL_MESSAGE_LIMIT = 1500
 FULL_MAX_LINES = 200
 NODE_LINES = 6
+NODE_TARGET = 20
 NODE_CHAR_LIMIT = 450
 
 _TIMESTAMP = re.compile(r"\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]")
@@ -180,38 +182,44 @@ def format_lyrics_nodes(
     max_lines: int = 4,
     full: bool = False,
     romaji: bool = False,
-    per_node: int = NODE_LINES,
+    per_node: int | None = None,
 ) -> list[str]:
-    """Split lyrics into short forward-message nodes, a few lines each."""
+    """Keep aligned lines together and batch longer songs into fewer nodes."""
     if not lyrics.lines or lyrics.instrumental:
         return []
     line_cap = FULL_MAX_LINES if full else max(1, min(int(max_lines), 10))
-    blocks: list[str] = []
-    for line in lyrics.lines[:line_cap]:
+    lines = lyrics.lines[:line_cap]
+    paired = any(line.translation or (romaji and line.roman) for line in lines)
+    if per_node is None:
+        per_node = NODE_LINES
+        if paired:
+            per_node = 1 if len(lines) <= 10 else max(2, ceil(len(lines) / NODE_TARGET))
+    per_node = max(1, per_node)
+    separator = "\n\n" if paired else "\n"
+    header = f"《{_clip(' '.join(str(title).split()), TITLE_CHAR_LIMIT)}》· 歌词"
+    footer = f"https://music.163.com/song?id={song_id}"
+    if len(lyrics.lines) > line_cap:
+        footer = "……\n" + footer
+
+    nodes: list[str] = []
+    current: list[str] = []
+    for index, line in enumerate(lines):
         parts = [_clip(line.text)]
         if romaji and line.roman:
             parts.append(_clip(line.roman))
         if line.translation:
             parts.append(_clip(line.translation))
-        blocks.append("\n".join(parts))
-    per_node = max(1, per_node)
-    nodes: list[str] = []
-    current: list[str] = []
-    current_len = 0
-    for block in blocks:
+        block = "\n".join(parts)
+        if index == 0:
+            block = header + separator + block
+        if index == len(lines) - 1:
+            block += separator + footer
         if current and (
-            len(current) >= per_node or current_len + len(block) + 1 > NODE_CHAR_LIMIT
+            len(current) >= per_node
+            or len(separator.join([*current, block])) > NODE_CHAR_LIMIT
         ):
-            nodes.append("\n".join(current))
+            nodes.append(separator.join(current))
             current = []
-            current_len = 0
         current.append(block)
-        current_len += len(block) + (1 if len(current) > 1 else 0)
-    if current:
-        nodes.append("\n".join(current))
-    if len(lyrics.lines) > line_cap:
-        nodes[-1] += "\n……"
-    header = f"《{_clip(' '.join(str(title).split()), TITLE_CHAR_LIMIT)}》· 歌词"
-    nodes[0] = header + "\n" + nodes[0]
-    nodes[-1] += f"\nhttps://music.163.com/song?id={song_id}"
+    nodes.append(separator.join(current))
     return nodes

@@ -4,7 +4,13 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from core.lyrics import format_lyrics_message, format_lyrics_nodes, parse_lyrics
+from core.lyrics import (
+    LyricLine,
+    Lyrics,
+    format_lyrics_message,
+    format_lyrics_nodes,
+    parse_lyrics,
+)
 from core.music_api import DownloadSource, MusicAPI
 from test_selection import FakeEvent, MusicPlugin
 
@@ -292,6 +298,35 @@ def test_config_schema_has_no_group_whitelist():
     assert schema["lyrics_full_text"]["default"] is False
     assert schema["lyrics_romaji"]["default"] is False
     assert schema["lyrics_max_lines"]["default"] == 4
+
+
+def test_short_forward_keeps_each_pair_in_its_own_node():
+    nodes = format_lyrics_nodes("Song", 7, parse_lyrics(NEW), romaji=True)
+    assert nodes == [
+        "《Song》· 歌词\n\nfirst\nichi\n一",
+        "second\n二",
+        "third",
+        "fourth\n\n……\nhttps://music.163.com/song?id=7",
+    ]
+
+
+@pytest.mark.parametrize("count", [11, 40, 41, 200])
+def test_long_forward_groups_pairs_with_blank_lines(count):
+    lyrics = Lyrics(tuple(LyricLine(i, f"L{i}", f"T{i}") for i in range(count)))
+    nodes = format_lyrics_nodes("Song", 7, lyrics, full=True)
+    assert len(nodes) <= 20
+    assert "\n\n".join(nodes).split("\n\n")[1:-1] == [
+        f"L{i}\nT{i}" for i in range(count)
+    ]
+
+
+def test_forward_counts_title_and_link_toward_node_limit():
+    line = LyricLine(0, "a" * 100, "b" * 100, "c" * 10)
+    nodes = format_lyrics_nodes(
+        "歌" * 40, 12345678, Lyrics((line,) * 12), full=True, romaji=True
+    )
+    assert all(len(node) <= 450 for node in nodes)
+    assert sum(node.count("a" * 100) for node in nodes) == 12
 
 
 def test_nodes_split_every_few_lines_and_keep_link_last():
