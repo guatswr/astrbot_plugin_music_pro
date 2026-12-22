@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 from PIL import Image
 
+from core.lyrics import parse_lyrics
 from core.music_card import parse_music_link
 from core.song_info import SongInfo, parse_song_info
 from core.song_poster import render_poster
@@ -85,6 +86,8 @@ def link_plugin(**cfg):
     plugin = MusicPlugin(None, cfg)
     plugin._is_aiocqhttp_event = lambda event: True
     plugin._send_song_info = AsyncMock(return_value="")
+    plugin.music.get_song_metadata = AsyncMock(return_value=None)
+    plugin.music.get_lyrics = AsyncMock(return_value=None)
     plugin.music.get_download_source = AsyncMock(
         return_value=DownloadSource("https://cdn.example/t", ".flac", "lossless"))
     plugin._send_aiocqhttp_download_file = AsyncMock(return_value=True)
@@ -103,6 +106,41 @@ def test_link_downloads_lossless_once_in_groups_only():
         await asyncio.gather(*plugin._background_tasks)
         plugin.music.get_download_source.assert_awaited_once_with(33367332, "lossless")
         plugin._send_aiocqhttp_download_file.assert_awaited_once()
+        await plugin.terminate()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("sent", [True, False])
+def test_link_forwards_lyrics_once_only_after_successful_upload(sent):
+    async def run():
+        plugin = link_plugin()
+        plugin._send_aiocqhttp_download_file.return_value = sent
+        plugin.music.get_song_metadata.return_value = ("Song", "Artist")
+        plugin.music.get_lyrics.return_value = parse_lyrics({
+            "lrc": {"lyric": "[00:01]first\n[00:02]second"},
+            "tlyric": {"lyric": "[00:01]一\n[00:02]二"},
+        })
+        event = card_event(URL, group="123456")
+        await plugin.on_music_card(event)
+        await plugin.on_music_card(event)
+        while plugin._background_tasks:
+            await asyncio.gather(*plugin._background_tasks)
+        plugin._send_aiocqhttp_download_file.assert_awaited_once()
+        forwards = [
+            call.kwargs for call in event.bot.api.call_action.await_args_list
+            if call.args and call.args[0] == "send_group_forward_msg"
+        ]
+        if sent:
+            plugin.music.get_lyrics.assert_awaited_once_with(33367332)
+            assert len(forwards) == 1
+            assert forwards[0]["group_id"] == 123456
+            first, second = forwards[0]["messages"]
+            assert first["data"]["content"][0]["data"]["text"] == "《Song》· 歌词\n\nfirst\n一"
+            assert second["data"]["content"][0]["data"]["text"].startswith("second\n二")
+        else:
+            plugin.music.get_lyrics.assert_not_awaited()
+            assert not forwards
         await plugin.terminate()
 
     asyncio.run(run())

@@ -67,5 +67,10 @@ def parse_music_link(text: object) -> dict | None:
     ):
         song_id = _jump_id(match[0].rstrip(")）]】,，.。!！"))
         if song_id:
-            return {"id": song_id, "name": "网易云音乐", "artist": str(song_id)}
+            return {
+                "id": song_id,
+                "name": "网易云音乐",
+                "artist": str(song_id),
+                "source": "link",
+            }
     return None

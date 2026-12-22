@@ -66,7 +66,7 @@ class LibraryUploadSession:
     processed_message_ids: set[str] = field(default_factory=set)
 
 
-@register("music_pro", "一只小白", "点歌插件Pro", "v1.10.4")
+@register("music_pro", "一只小白", "点歌插件Pro", "v1.10.5")
 class MusicPlugin(Star):
 
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -746,7 +746,7 @@ class MusicPlugin(Star):
         return info.cover if info else ""
 
     def _lyrics_allowed(self, event: AstrMessageEvent, song: dict) -> bool:
-        """Lyrics are opt-in per group and never sent to private chats."""
+        """Only send lyrics for online songs delivered in groups."""
         if song.get("source") == "library" or event.is_private_chat():
             return False
         return bool(event.get_group_id())
@@ -1308,6 +1308,8 @@ class MusicPlugin(Star):
                 await self._recall_messages(event, notice_id)
             if not sent:
                 await event.send(event.plain_result("歌曲文件上传失败，请检查群文件权限和容量。"))
+            elif song.get("source") == "link":
+                self._schedule_lyrics(event, {**song, "name": title})
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=1100)
     async def on_library_upload_input(self, event: AstrMessageEvent):
