@@ -1,4 +1,6 @@
+import asyncio
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -17,6 +19,17 @@ AUDIO_QUALITY_BITRATES = {
     "lossless": 999000,
     "hires": 999000,
 }
+
+
+DOWNLOAD_LEVELS = ("hires", "lossless", "exhigh", "higher", "standard")
+
+
+@dataclass(frozen=True)
+class DownloadSource:
+    url: str = field(repr=False)
+    extension: str
+    quality: str
+    size: int | None = None
 
 
 class DownloadTooLargeError(Exception):
@@ -210,15 +223,53 @@ class MusicAPI:
                 continue
             yield song
 
-    async def get_card_audio(self, song_id: int) -> tuple[str, str] | None:
-        """Prefer FLAC, then compare actual bitrates across silent downgrades."""
+    async def _probe_format(self, url: str) -> str | None:
+        """Read only the file signature, without API credentials or redirects."""
+        session = await self._get_session()
+        try:
+            async with session.get(
+                url,
+                headers={"Range": "bytes=0-11", "Accept-Encoding": "identity"},
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=5),
+            ) as response:
+                if response.status not in (200, 206):
+                    return None
+                header = await response.content.readexactly(12)
+        except (
+            aiohttp.ClientError, asyncio.TimeoutError,
+            asyncio.IncompleteReadError, ValueError,
+        ):
+            return None
+        if header.startswith(b"fLaC"):
+            return "flac"
+        if header.startswith(b"ID3") or header[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xe3"):
+            return "mp3"
+        if header.startswith(b"OggS"):
+            return "ogg"
+        if header[4:8] == b"ftyp":
+            return "m4a"
+        if header[:2] in (b"\xff\xf1", b"\xff\xf9"):
+            return "aac"
+        return None
+
+    async def get_download_source(
+        self, song_id: int, quality: str = DEFAULT_DOWNLOAD_QUALITY
+    ) -> DownloadSource | None:
+        """Compare complete sources, including silent downgrades from either API."""
         best = None
         best_rate = -1
-        for quality in ("lossless", "exhigh", "higher", "standard"):
-            async for song in self._song_sources(song_id, quality):
-                if str(song.get("id")) != str(song_id) or song.get("freeTrialInfo") is not None:
+        probes: dict[str, str | None] = {}
+        for level_request in DOWNLOAD_LEVELS[DOWNLOAD_LEVELS.index(quality):]:
+            async for song in self._song_sources(song_id, level_request):
+                if (
+                    str(song.get("id")) != str(song_id)
+                    or song.get("code", 200) != 200
+                    or song.get("freeTrialInfo") is not None
+                ):
                     continue
                 url = song["url"]
+                level = song.get("level")
                 suffix = Path(urlsplit(url).path).suffix.lower()
                 formats = {
                     str(song[key]).lower()
@@ -227,23 +278,41 @@ class MusicAPI:
                 }
                 if suffix in (".flac", ".mp3", ".aac", ".m4a", ".ogg", ".wav"):
                     formats.add(suffix[1:])
-                if len(formats) != 1:
-                    continue
-                fmt = formats.pop()
-                level = song.get("level")
+                # Real FLAC responses sometimes carry encodeType=mp3.
+                if len(formats) != 1 or (
+                    level in ("lossless", "hires") and "flac" not in formats
+                ):
+                    if url not in probes:
+                        probes[url] = await self._probe_format(url)
+                        logger.info(
+                            f"歌曲 {song_id} 格式核验结果: {probes[url] or '无法确认'}"
+                        )
+                    fmt = probes[url]
+                else:
+                    fmt = formats.pop()
+                size = song.get("size")
+                if type(size) is not int or size <= 0:
+                    size = None
                 if fmt == "flac" and level in (None, "lossless", "hires"):
-                    return url, ".flac"
+                    return DownloadSource(url, ".flac", level or "lossless", size)
                 if fmt not in ("mp3", "aac", "m4a", "ogg"):
                     continue
                 rate = song.get("br")
-                if type(rate) is not int or rate <= 0:
+                if type(rate) is not int or not 0 < rate <= 320000:
                     rate = AUDIO_QUALITY_BITRATES.get(str(level), 0)
-                    if rate > AUDIO_QUALITY_BITRATES["exhigh"]:
+                    if rate > 320000:
                         rate = 0
                 if rate > best_rate:
-                    best = url, "." + fmt
+                    quality_key = next(
+                        (key for key in ("exhigh", "higher", "standard")
+                         if rate == AUDIO_QUALITY_BITRATES[key]),
+                        f"{rate / 1000:g} kbps" if rate else fmt.upper(),
+                    )
+                    best = DownloadSource(url, "." + fmt, quality_key, size)
                     best_rate = rate
-            if best_rate >= AUDIO_QUALITY_BITRATES["exhigh"]:
+                    if rate >= AUDIO_QUALITY_BITRATES[level_request]:
+                        return best
+            if best_rate >= min(AUDIO_QUALITY_BITRATES[level_request], 320000):
                 break
         return best
 

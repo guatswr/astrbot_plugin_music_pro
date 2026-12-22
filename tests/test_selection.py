@@ -15,6 +15,7 @@ from astrbot_plugin_music_pro.main import (
     MusicPlugin,
     PendingSelection,
 )
+from astrbot_plugin_music_pro.core.music_api import DownloadSource
 from astrbot_plugin_music_pro.core.local_library import LocalMusicLibrary
 
 
@@ -84,7 +85,7 @@ def test_card_upload_once_and_ignore_private_self_and_disabled():
         plugin = MusicPlugin(None, {"download_quality": "standard"})
         plugin._is_aiocqhttp_event = lambda event: True
         url = "https://cdn.example/track"
-        plugin.music.get_card_audio = AsyncMock(return_value=(url, ".mp3"))
+        plugin.music.get_download_source = AsyncMock(return_value=DownloadSource(url, ".mp3", "exhigh"))
         music = {
             "jumpUrl": "https://y.music.163.com/m/song?id=123&userid=456",
             "title": "A/B", "desc": "Singer", "musicUrl": "https://ignored.example/",
@@ -92,7 +93,7 @@ def test_card_upload_once_and_ignore_private_self_and_disabled():
         card = json.dumps({"meta": {"music": music}})
         raw = {"message": [{"type": "json", "data": {"data": card}}]}
         event = FakeEvent(raw_message=raw)
-        action = AsyncMock(return_value={"retcode": 0})
+        action = AsyncMock(return_value={"retcode": 0, "message_id": 99})
         event.bot = SimpleNamespace(api=SimpleNamespace(call_action=action))
         await plugin.on_music_card(FakeEvent(group="", raw_message=raw))
         await plugin.on_music_card(FakeEvent(sender="bot", raw_message=raw))
@@ -103,8 +104,15 @@ def test_card_upload_once_and_ignore_private_self_and_disabled():
         await plugin.on_music_card(event)
         await plugin.on_music_card(event)
         await asyncio.gather(*plugin._background_tasks)
-        plugin.music.get_card_audio.assert_awaited_once_with(123)
-        action.assert_awaited_once_with(
+        plugin.music.get_download_source.assert_awaited_once_with(123, "lossless")
+        assert [call.args[0] for call in action.await_args_list] == [
+            "send_group_msg", "upload_group_file", "delete_msg"
+        ]
+        notice = action.await_args_list[0].kwargs["message"][0]["data"]["text"]
+        assert "暂时没拿到无损音质" in notice
+        assert "《A/B》的极高音质版本，稍等哦～" in notice
+        action.assert_awaited_with("delete_msg", message_id=99)
+        action.assert_any_await(
             "upload_group_file", group_id="group", file=url, name="A_B-Singer.mp3"
         )
         assert not event.sent
@@ -117,7 +125,7 @@ def test_native_card_without_full_audio_does_not_upload():
     async def run():
         plugin = MusicPlugin(None, {})
         plugin._is_aiocqhttp_event = lambda event: True
-        plugin.music.get_card_audio = AsyncMock(return_value=None)
+        plugin.music.get_download_source = AsyncMock(return_value=None)
         plugin._send_aiocqhttp_download_file = AsyncMock()
         event = FakeEvent(raw_message={"message": [
             {"type": "music", "data": {"type": "163", "id": "44"}}
@@ -476,7 +484,9 @@ def test_download_flow_sends_card_file_and_recalls_messages():
         audio_url = "https://music.example/audio/track.flac?token=secret"
         plugin.music = SimpleNamespace(
             download_quality="lossless",
-            get_song_url=AsyncMock(return_value=audio_url),
+            get_download_source=AsyncMock(
+                return_value=DownloadSource(audio_url, ".flac", "lossless", 35410798)
+            ),
             get_cover=AsyncMock(return_value="https://music.example/cover.jpg"),
             download_audio=AsyncMock(return_value=True),
         )
@@ -493,11 +503,7 @@ def test_download_flow_sends_card_file_and_recalls_messages():
             cleanup_message_ids=(101, 202),
         )
 
-        plugin.music.get_song_url.assert_awaited_once_with(
-            1,
-            quality="lossless",
-            allow_preview=False,
-        )
+        plugin.music.get_download_source.assert_awaited_once_with(1, "lossless")
         plugin._send_card.assert_awaited_once_with(
             event,
             song,
@@ -527,7 +533,9 @@ def test_aiocq_download_delegates_remote_url_to_napcat():
         audio_url = "https://music.example/audio/track.flac?token=secret"
         plugin.music = SimpleNamespace(
             download_quality="lossless",
-            get_song_url=AsyncMock(return_value=audio_url),
+            get_download_source=AsyncMock(
+                return_value=DownloadSource(audio_url, ".flac", "lossless", 35410798)
+            ),
             get_cover=AsyncMock(return_value="https://music.example/cover.jpg"),
             download_audio=AsyncMock(return_value=True),
         )
@@ -545,10 +553,44 @@ def test_aiocq_download_delegates_remote_url_to_napcat():
             event,
             "Song-Artist.flac",
             audio_url,
+            35410798,
         )
         plugin.music.download_audio.assert_not_awaited()
         plugin._recall_messages.assert_awaited_with(event, 303)
         assert event.stopped
+
+    asyncio.run(scenario())
+
+
+def test_upload_error_checks_group_files_before_retry_and_redacts_log():
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        event = FakeEvent()
+        url = "https://cdn.example/song?token=secret"
+        failed = {"status": "failed", "retcode": 1200, "message": url}
+        item = {
+            "file_name": "Song.flac", "file_size": 35410798,
+            "upload_time": 100, "uploader": "bot",
+        }
+        for entry, retry in [
+            (item, False), (dict(item, upload_time=80), True),
+            (dict(item, file_size=6778880), True), (dict(item, uploader="other"), True),
+        ]:
+            action = AsyncMock(side_effect=[failed, {"files": [entry]}, {"retcode": 0}])
+            event.bot = SimpleNamespace(api=SimpleNamespace(call_action=action))
+            with patch("astrbot_plugin_music_pro.main.time.time", return_value=100), patch(
+                "astrbot_plugin_music_pro.main.logger"
+            ) as log:
+                assert await plugin._send_aiocqhttp_download_file(
+                    event, "Song.flac", url, 35410798
+                )
+                warning = log.warning.call_args.args[0]
+                assert "upload_group_file" in warning and "1200" in warning
+                assert "secret" not in warning
+            actions = ["upload_group_file", "get_group_root_files"]
+            if retry:
+                actions.append("send_group_msg")
+            assert [call.args[0] for call in action.await_args_list] == actions
 
     asyncio.run(scenario())
 
