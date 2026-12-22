@@ -67,7 +67,7 @@
 图片按数据可用性展示封面、专辑、时长、发行日期、曲风、语种、制作名单、
 副歌片段、歌词版本、网易云热度与评论数。节拍示意根据网易云百科标注的
 BPM 等间隔绘制，不代表逐拍检测结果。下载时还显示选中的音质、格式及
-接口返回的文件大小。歌词只检查版本，不在群内发送歌词正文。
+接口返回的文件大小。听歌手册本身只检查歌词版本，歌词消息见下节。
 
 插件通过已配置的网易云 API 并行获取资料，用 Pillow 在本机绘图。专辑封面以圆形嵌在黑胶唱片中央，缺封面时
 使用内置图片 `assets/fallback_cover.png`，缺字段时省略对应内容。资料查询、绘图和图片发送合计最多
@@ -76,6 +76,29 @@ BPM 等间隔绘制，不代表逐拍检测结果。下载时还显示选中的�
 
 手动打包时请保留整个 `assets/` 目录。随附的 [Droid Sans Fallback](https://android.googlesource.com/platform/frameworks/base/+/android-4.4_r1/data/fonts/DroidSansFallback.ttf)
 来自 Android Open Source Project，授权说明见 [NOTICE](assets/fonts/NOTICE)。
+
+## 群歌词消息
+
+默认关闭。在 `lyrics_groups` 中填写群号后，网易云点歌的语音送达或手动下歌的文件上传成功，
+插件会在同一个群追加一条歌词消息；搜索列表、卡片自动下载、私聊、失败分支和 AI 点歌不会触发。
+
+```json
+{
+  "lyrics_groups": ["123456789"],
+  "lyrics_max_lines": 4,
+  "lyrics_full_text": false,
+  "lyrics_romaji": false
+}
+```
+
+消息格式为「《歌名》· 歌词」，随后是前 `lyrics_max_lines` 行原文、同时间轴的译文，
+最后附网易云歌曲页链接。译文时间轴对不上时不显示；罗马音需 `lyrics_romaji` 开启。
+`lyrics_full_text` 仅应在已取得转载许可或歌词可合法完整分享时开启，开启后仍只发一条消息，
+超过长度上限的部分会被截断，不会拆成多条或改用文件。
+
+歌词通过 `/lyric/new` 获取，仅在其失败或没有原文时回退到 `/lyric`，请求不携带 `nodejs_cookie`。
+逐字歌词 `yrc` 不会被当作普通 LRC 解析。纯音乐、无歌词、查询超时或发送失败都会静默跳过。
+结果在内存中缓存 10 分钟（失败缓存 30 秒），同一首歌的并发请求只查询一次，日志不记录歌词内容。
 
 ## 本地曲库
 

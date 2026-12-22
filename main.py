@@ -18,6 +18,7 @@ from astrbot.core.message.components import Record
 from astrbot.core.config.astrbot_config import AstrBotConfig
 
 from .core.music_api import DOWNLOAD_LEVELS, DownloadSource, DownloadTooLargeError, MusicAPI
+from .core.lyrics import format_lyrics_message
 from .core.music_card import parse_music_card
 from .core.card_signer import CardSigner
 from .core.local_library import LocalMusicLibrary
@@ -43,6 +44,8 @@ LIBRARY_FILE_TIMEOUT = 300
 LIBRARY_VOICE_TRANSCODE_TIMEOUT = 180
 DIRECT_MP3_SIZE_LIMIT = 12 * 1024 * 1024
 LIBRARY_SEND_CONCURRENCY = 2
+LYRICS_TIMEOUT = 15
+LYRICS_MAX_PENDING = 8
 
 
 @dataclass
@@ -63,7 +66,7 @@ class LibraryUploadSession:
     processed_message_ids: set[str] = field(default_factory=set)
 
 
-@register("music_pro", "一只小白", "点歌插件Pro", "v1.8.0")
+@register("music_pro", "一只小白", "点歌插件Pro", "v1.9.0")
 class MusicPlugin(Star):
 
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -90,6 +93,8 @@ class MusicPlugin(Star):
         self._background_tasks: set[asyncio.Task] = set()
         self._recent_cards: deque[tuple[str, str, str]] = deque(maxlen=256)
         self._card_slots = asyncio.Semaphore(2)
+        self._lyrics_pending = 0
+        self._recent_lyrics: deque[tuple[str, str, str]] = deque(maxlen=64)
         self._library_voice_locks: dict[str, asyncio.Lock] = {}
         self._library_send_semaphore = asyncio.Semaphore(
             LIBRARY_SEND_CONCURRENCY
@@ -739,6 +744,73 @@ class MusicPlugin(Star):
             logger.warning(f"跳过听歌手册，继续发送歌曲: {type(error).__name__}")
         return info.cover if info else ""
 
+    def _lyrics_allowed(self, event: AstrMessageEvent, song: dict) -> bool:
+        """Lyrics are opt-in per group and never sent to private chats."""
+        cfg = getattr(self, "cfg", None)
+        if cfg is None or song.get("source") == "library":
+            return False
+        groups = cfg.get("lyrics_groups") or []
+        if isinstance(groups, (str, int)):
+            groups = [groups]
+        allowed = {str(group).strip() for group in groups if str(group).strip()}
+        if not allowed or event.is_private_chat():
+            return False
+        group_id = event.get_group_id()
+        return bool(group_id) and str(group_id) in allowed
+
+    def _schedule_lyrics(self, event: AstrMessageEvent, song: dict) -> None:
+        """Queue one lyric message for a delivered song; never raises."""
+        try:
+            if not self._lyrics_allowed(event, song):
+                return
+            song_id = int(song["id"])
+            message_id = self._event_message_id(event)
+            if message_id is not None:
+                key = (str(event.get_group_id()), str(message_id), str(song_id))
+                if key in self._recent_lyrics:
+                    return
+                self._recent_lyrics.append(key)
+            if self._lyrics_pending >= LYRICS_MAX_PENDING:
+                return
+            self._lyrics_pending += 1
+            task = self._start_background_task(
+                self._deliver_lyrics(event, song_id, str(song.get("name", ""))),
+                "歌词消息",
+            )
+            task.add_done_callback(self._lyrics_done)
+        except Exception as error:
+            logger.warning(f"跳过歌词消息: {type(error).__name__}")
+
+    def _lyrics_done(self, _task: asyncio.Task) -> None:
+        self._lyrics_pending = max(0, self._lyrics_pending - 1)
+
+    async def _deliver_lyrics(
+        self, event: AstrMessageEvent, song_id: int, title: str
+    ) -> None:
+        """Silently skip when lyrics are missing or any step fails."""
+        try:
+            lyrics = await asyncio.wait_for(
+                self.music.get_lyrics(song_id), timeout=LYRICS_TIMEOUT
+            )
+            if not lyrics:
+                return
+            try:
+                max_lines = int(self.cfg.get("lyrics_max_lines", 4))
+            except (TypeError, ValueError):
+                max_lines = 4
+            text = format_lyrics_message(
+                title,
+                song_id,
+                lyrics,
+                max_lines=max_lines,
+                full=bool(self.cfg.get("lyrics_full_text", False)),
+                romaji=bool(self.cfg.get("lyrics_romaji", False)),
+            )
+            if text:
+                await self._send_trackable_text(event, text)
+        except Exception as error:
+            logger.debug(f"跳过歌词消息: {type(error).__name__}")
+
     async def _send_card(
         self,
         event: AstrMessageEvent,
@@ -820,11 +892,10 @@ class MusicPlugin(Star):
         event: AstrMessageEvent,
         song: dict,
         cleanup_message_ids: tuple[Any, ...] = (),
-    ):
-        """发送歌曲卡片和语音，失败时降级为文本链接。"""
+    ) -> bool:
+        """发送歌曲卡片和语音，失败时降级为文本链接；仅语音送达时返回 True。"""
         if song.get("source") == "library":
-            await self._send_library_song(event, song, cleanup_message_ids)
-            return
+            return await self._send_library_song(event, song, cleanup_message_ids)
         logger.info(f"正在获取《{song['name']}》的播放链接...")
 
         # 获取音频直链
@@ -832,7 +903,7 @@ class MusicPlugin(Star):
         if not audio:
             await event.send(event.plain_result("呜……亚托莉暂时找不到这首歌的音源"))
             event.stop_event()
-            return
+            return False
 
         cover = await self._send_song_info(event, song)
         cover = cover or await self.music.get_cover(song["id"])
@@ -849,13 +920,15 @@ class MusicPlugin(Star):
             await self._recall_messages(event, loading_message_id)
         if voice_sent:
             event.stop_event()
-            return
+            self._schedule_lyrics(event, song)
+            return True
 
         try:
             await event.send(event.plain_result(f"{song['name']} - {song['artist']}\n{audio}"))
         except Exception as e:
             logger.error(f"文本链接发送失败: {e}")
         event.stop_event()
+        return False
 
     @staticmethod
     def _download_filename(song: dict, audio_url: str, *, extension: str = "") -> str:
@@ -974,8 +1047,8 @@ class MusicPlugin(Star):
         event: AstrMessageEvent,
         song: dict,
         cleanup_message_ids: tuple[Any, ...] = (),
-    ) -> None:
-        """发送歌曲卡片并将完整音频作为命名文件上传。"""
+    ) -> bool:
+        """发送歌曲卡片并将完整音频作为命名文件上传；仅文件送达时返回 True。"""
         quality = self.music.download_quality
         logger.info(
             f"正在获取《{song['name']}》的 {quality} 下载链接..."
@@ -987,7 +1060,7 @@ class MusicPlugin(Star):
                 event.plain_result("呜……亚托莉暂时找不到这首歌的下载音源")
             )
             event.stop_event()
-            return
+            return False
 
         audio = source.url
         cover = await self._send_song_info(event, song, source)
@@ -1028,6 +1101,9 @@ class MusicPlugin(Star):
                 f"文件上传失败了……可以先从这里下载：\n{audio}"
             ))
         event.stop_event()
+        if file_sent:
+            self._schedule_lyrics(event, song)
+        return file_sent
 
     async def _begin_selection(
         self,

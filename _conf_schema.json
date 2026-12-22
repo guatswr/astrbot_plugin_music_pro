@@ -48,5 +48,32 @@
             "hires"
         ],
         "default": "lossless"
+    },
+    "lyrics_groups": {
+        "description": "歌词消息群白名单",
+        "hint": "填写允许在点歌或下歌成功后追加歌词消息的 QQ 群号，每行一个。留空表示关闭；私聊不会发送",
+        "type": "list",
+        "items": {
+            "type": "string"
+        },
+        "default": []
+    },
+    "lyrics_max_lines": {
+        "description": "歌词消息行数",
+        "hint": "未开启全文时，每次最多发送的原文行数（1-10），有同时间轴译文时一并附上",
+        "type": "int",
+        "default": 4
+    },
+    "lyrics_full_text": {
+        "description": "允许发送歌词全文",
+        "hint": "仅在已取得转载许可或歌词可合法完整分享时开启。开启后仍只发一条消息，超出长度上限的部分会被截断",
+        "type": "bool",
+        "default": false
+    },
+    "lyrics_romaji": {
+        "description": "附带罗马音",
+        "hint": "仅在歌曲有同时间轴罗马音时附上，默认关闭",
+        "type": "bool",
+        "default": false
     }
 }

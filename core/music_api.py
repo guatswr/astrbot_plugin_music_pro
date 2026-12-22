@@ -8,10 +8,14 @@ from urllib.parse import urlsplit
 import aiohttp
 from astrbot.api import logger
 
+from .lyrics import Lyrics, parse_lyrics
 from .song_info import SongInfo, lyric_types, parse_song_info
 
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=12, connect=4)
 DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(total=300, connect=10, sock_read=60)
+LYRICS_CACHE_TTL = 600
+LYRICS_MISS_TTL = 30
+LYRICS_CACHE_MAX = 128
 DEFAULT_AUDIO_QUALITY = "exhigh"
 DEFAULT_DOWNLOAD_QUALITY = "lossless"
 AUDIO_QUALITY_BITRATES = {
@@ -68,6 +72,8 @@ class MusicAPI:
         self._session = None
         self._info_cache: dict[int, tuple[float, SongInfo, bytes]] = {}
         self._info_slots = asyncio.Semaphore(2)
+        self._lyrics_cache: dict[int, tuple[float, Lyrics | None]] = {}
+        self._lyrics_inflight: dict[int, asyncio.Task] = {}
 
     @property
     def configuration_error(self) -> str:
@@ -472,6 +478,47 @@ class MusicAPI:
             target.unlink(missing_ok=True)
             return False
 
+    async def get_lyrics(self, song_id) -> Lyrics | None:
+        """Fetch lyrics without credentials; concurrent calls share one request."""
+        try:
+            sid = int(song_id)
+        except (TypeError, ValueError):
+            return None
+        if sid <= 0:
+            return None
+        hit = self._lyrics_cache.get(sid)
+        if hit and hit[0] > time.monotonic():
+            return hit[1]
+        task = self._lyrics_inflight.get(sid)
+        if task is None:
+            task = asyncio.create_task(self._load_lyrics(sid))
+            self._lyrics_inflight[sid] = task
+
+            def forget(done: asyncio.Task, key: int = sid) -> None:
+                if self._lyrics_inflight.get(key) is done:
+                    del self._lyrics_inflight[key]
+
+            task.add_done_callback(forget)
+        return await asyncio.shield(task)
+
+    async def _load_lyrics(self, sid: int) -> Lyrics | None:
+        lyrics = None
+        # The new endpoint first; the legacy one only when it failed or had no original.
+        for path in ("lyric/new", "lyric"):
+            data = await self._get_json(
+                self._api_url(path), params={"id": sid}, use_auth=False
+            )
+            lyrics = parse_lyrics(data)
+            if lyrics is not None:
+                break
+        if lyrics is not None and lyrics.instrumental:
+            lyrics = None
+        if len(self._lyrics_cache) >= LYRICS_CACHE_MAX:
+            self._lyrics_cache.pop(next(iter(self._lyrics_cache)))
+        ttl = LYRICS_CACHE_TTL if lyrics else LYRICS_MISS_TTL
+        self._lyrics_cache[sid] = (time.monotonic() + ttl, lyrics)
+        return lyrics
+
     @staticmethod
     def format_search_result(songs: list, operation: str = "play") -> str:
         action = "下载" if operation == "download" else "播放"
@@ -485,5 +532,9 @@ class MusicAPI:
 
     async def close(self):
         self._info_cache.clear()
+        self._lyrics_cache.clear()
+        for task in list(self._lyrics_inflight.values()):
+            task.cancel()
+        self._lyrics_inflight.clear()
         if self._session and not self._session.closed:
             await self._session.close()
