@@ -9,7 +9,8 @@ LINE_CHAR_LIMIT = 100
 TITLE_CHAR_LIMIT = 40
 PARTIAL_MESSAGE_LIMIT = 500
 FULL_MESSAGE_LIMIT = 1500
-FULL_MAX_LINES = 120
+FULL_MAX_LINES = 200
+NODE_LINES = 6
 
 _TIMESTAMP = re.compile(r"\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]")
 _METADATA_TAG = re.compile(r"^\[[A-Za-z][A-Za-z0-9_-]*:[^\]]*\]")
@@ -168,3 +169,37 @@ def format_lyrics_message(
     if not blocks:
         return ""
     return "\n".join([header, *blocks, *(["……"] if truncated else []), footer])
+
+
+def format_lyrics_nodes(
+    title: str,
+    song_id: int | str,
+    lyrics: Lyrics,
+    *,
+    max_lines: int = 4,
+    full: bool = False,
+    romaji: bool = False,
+    per_node: int = NODE_LINES,
+) -> list[str]:
+    """Split lyrics into short forward-message nodes, a few lines each."""
+    if not lyrics.lines or lyrics.instrumental:
+        return []
+    line_cap = FULL_MAX_LINES if full else max(1, min(int(max_lines), 10))
+    blocks: list[str] = []
+    for line in lyrics.lines[:line_cap]:
+        parts = [_clip(line.text)]
+        if romaji and line.roman:
+            parts.append(_clip(line.roman))
+        if line.translation:
+            parts.append(_clip(line.translation))
+        blocks.append("\n".join(parts))
+    per_node = max(1, per_node)
+    nodes = [
+        "\n".join(blocks[i:i + per_node]) for i in range(0, len(blocks), per_node)
+    ]
+    if len(lyrics.lines) > line_cap:
+        nodes[-1] += "\n……"
+    header = f"《{_clip(' '.join(str(title).split()), TITLE_CHAR_LIMIT)}》· 歌词"
+    nodes[0] = header + "\n" + nodes[0]
+    nodes[-1] += f"\nhttps://music.163.com/song?id={song_id}"
+    return nodes

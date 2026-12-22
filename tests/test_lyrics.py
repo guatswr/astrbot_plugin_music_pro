@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from core.lyrics import format_lyrics_message, parse_lyrics
+from core.lyrics import format_lyrics_message, format_lyrics_nodes, parse_lyrics
 from core.music_api import DownloadSource, MusicAPI
 from test_selection import FakeEvent, MusicPlugin
 
@@ -153,6 +153,7 @@ def lyric_plugin():
     plugin = MusicPlugin(None, {})
     plugin.music.get_lyrics = AsyncMock(return_value=parse_lyrics(NEW))
     plugin._send_trackable_text = AsyncMock()
+    plugin._send_lyrics_forward = AsyncMock()
     plugin._send_song_info = AsyncMock(return_value="")
     plugin._send_card = AsyncMock(return_value=True)
     plugin._send_voice_loading_notice = AsyncMock(return_value=1)
@@ -181,8 +182,9 @@ def test_play_triggers_exactly_one_lyric_message_after_voice():
         assert await plugin._send_song(FakeEvent(), dict(SONG)) is True
         await settle(plugin)
         plugin.music.get_lyrics.assert_awaited_once_with(1)
-        plugin._send_trackable_text.assert_awaited_once()
-        assert plugin._send_trackable_text.await_args.args[1].startswith("《Song》· 歌词")
+        plugin._send_lyrics_forward.assert_awaited_once()
+        plugin._send_trackable_text.assert_not_awaited()
+        assert plugin._send_lyrics_forward.await_args.args[1][0].startswith("《Song》· 歌词")
         await plugin.terminate()
 
     asyncio.run(run())
@@ -195,7 +197,7 @@ def test_download_triggers_exactly_one_lyric_message_after_upload():
         assert await plugin._send_download(FakeEvent(), dict(SONG)) is True
         await settle(plugin)
         plugin.music.get_lyrics.assert_awaited_once_with(1)
-        plugin._send_trackable_text.assert_awaited_once()
+        plugin._send_lyrics_forward.assert_awaited_once()
         await plugin.terminate()
 
     asyncio.run(run())
@@ -228,7 +230,7 @@ def test_private_chat_gets_nothing_and_any_group_gets_lyrics():
         plugin.music.get_lyrics.assert_not_awaited()
         await plugin._send_song(FakeEvent(group="any-group"), dict(SONG))
         await settle(plugin)
-        plugin._send_trackable_text.assert_awaited_once()
+        plugin._send_lyrics_forward.assert_awaited_once()
         await plugin.terminate()
 
     asyncio.run(run())
@@ -241,7 +243,7 @@ def test_same_operation_sends_once_and_card_download_never_does():
         plugin._schedule_lyrics(event, dict(SONG))
         plugin._schedule_lyrics(event, dict(SONG))
         await settle(plugin)
-        plugin._send_trackable_text.assert_awaited_once()
+        plugin._send_lyrics_forward.assert_awaited_once()
 
         plugin.music.get_lyrics.reset_mock()
         plugin._send_aiocqhttp_download_file = AsyncMock(return_value=True)
@@ -263,13 +265,17 @@ def test_lyric_problems_are_silent(failure):
         elif failure == "timeout":
             plugin.music.get_lyrics = AsyncMock(side_effect=TimeoutError)
         else:
+            plugin._send_lyrics_forward = AsyncMock(side_effect=RuntimeError("boom"))
             plugin._send_trackable_text = AsyncMock(side_effect=RuntimeError("boom"))
         event = FakeEvent()
         assert await plugin._send_song(event, dict(SONG)) is True
         await settle(plugin)
         assert event.stopped and not event.sent
         if failure != "send":
+            plugin._send_lyrics_forward.assert_not_awaited()
             plugin._send_trackable_text.assert_not_awaited()
+        else:
+            plugin._send_trackable_text.assert_awaited_once()
         await plugin.terminate()
 
     asyncio.run(run())
@@ -286,3 +292,46 @@ def test_config_schema_has_no_group_whitelist():
     assert schema["lyrics_full_text"]["default"] is False
     assert schema["lyrics_romaji"]["default"] is False
     assert schema["lyrics_max_lines"]["default"] == 4
+
+
+def test_nodes_split_every_few_lines_and_keep_link_last():
+    body = "\n".join(f"[00:{i:02}.00]line{i}" for i in range(20))
+    lyrics = parse_lyrics({"code": 200, "lrc": {"lyric": body}})
+    nodes = format_lyrics_nodes("Song", 7, lyrics, full=True)
+    assert [n.count("line") for n in nodes] == [6, 6, 6, 2]
+    assert nodes[0].startswith("《Song》· 歌词\nline0")
+    assert nodes[-1].endswith("https://music.163.com/song?id=7")
+    assert all(len(n) < 1500 for n in nodes)
+    partial = format_lyrics_nodes("Song", 7, lyrics)
+    assert len(partial) == 1 and partial[0].count("line") == 4
+    assert "……" in partial[0]
+
+
+def test_forward_payload_goes_to_same_group_and_failure_falls_back():
+    async def run():
+        plugin = lyric_plugin()
+        del plugin._send_lyrics_forward  # use the real method
+        event = FakeEvent(group="group")
+        event.get_self_id = lambda: "10001"
+        action = AsyncMock(return_value={"status": "ok", "retcode": 0})
+        event.bot = SimpleNamespace(api=SimpleNamespace(call_action=action))
+        plugin._schedule_lyrics(event, dict(SONG))
+        await settle(plugin)
+        action.assert_awaited_once()
+        assert action.await_args.args[0] == "send_group_forward_msg"
+        assert action.await_args.kwargs["group_id"] == "group"
+        node = action.await_args.kwargs["messages"][0]
+        assert node["type"] == "node" and node["data"]["user_id"] == 10001
+        assert node["data"]["content"][0]["data"]["text"].startswith("《Song》· 歌词")
+        plugin._send_trackable_text.assert_not_awaited()
+
+        action.side_effect = RuntimeError("nope")
+        event2 = FakeEvent(group="group", message_id=303)
+        event2.get_self_id = lambda: "10001"
+        event2.bot = event.bot
+        plugin._schedule_lyrics(event2, dict(SONG))
+        await settle(plugin)
+        plugin._send_trackable_text.assert_awaited_once()
+        await plugin.terminate()
+
+    asyncio.run(run())

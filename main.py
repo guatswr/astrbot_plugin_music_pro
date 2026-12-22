@@ -18,7 +18,7 @@ from astrbot.core.message.components import Record
 from astrbot.core.config.astrbot_config import AstrBotConfig
 
 from .core.music_api import DOWNLOAD_LEVELS, DownloadSource, DownloadTooLargeError, MusicAPI
-from .core.lyrics import format_lyrics_message
+from .core.lyrics import format_lyrics_message, format_lyrics_nodes
 from .core.music_card import parse_music_card, parse_music_link
 from .core.card_signer import CardSigner
 from .core.local_library import LocalMusicLibrary
@@ -66,7 +66,7 @@ class LibraryUploadSession:
     processed_message_ids: set[str] = field(default_factory=set)
 
 
-@register("music_pro", "一只小白", "点歌插件Pro", "v1.10.0")
+@register("music_pro", "一只小白", "点歌插件Pro", "v1.10.1")
 class MusicPlugin(Star):
 
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -776,6 +776,30 @@ class MusicPlugin(Star):
     def _lyrics_done(self, _task: asyncio.Task) -> None:
         self._lyrics_pending = max(0, self._lyrics_pending - 1)
 
+    async def _send_lyrics_forward(
+        self, event: AstrMessageEvent, texts: list[str]
+    ) -> None:
+        """Send lyric chunks as one merged-forward message in the same group."""
+        self_id = str(event.get_self_id())
+        user_id = int(self_id) if self_id.isdigit() else self_id
+        nodes = [
+            {
+                "type": "node",
+                "data": {
+                    "user_id": user_id,
+                    "nickname": "亚托莉",
+                    "content": [{"type": "text", "data": {"text": text}}],
+                },
+            }
+            for text in texts
+        ]
+        response = await event.bot.api.call_action(
+            "send_group_forward_msg",
+            group_id=event.get_group_id(),
+            messages=nodes,
+        )
+        self._ensure_onebot_success(response, "send_group_forward_msg")
+
     async def _deliver_lyrics(
         self, event: AstrMessageEvent, song_id: int, title: str
     ) -> None:
@@ -790,14 +814,21 @@ class MusicPlugin(Star):
                 max_lines = int(self.cfg.get("lyrics_max_lines", 4))
             except (TypeError, ValueError):
                 max_lines = 4
-            text = format_lyrics_message(
-                title,
-                song_id,
-                lyrics,
+            options = dict(
                 max_lines=max_lines,
                 full=bool(self.cfg.get("lyrics_full_text", False)),
                 romaji=bool(self.cfg.get("lyrics_romaji", False)),
             )
+            if self._is_aiocqhttp_event(event):
+                nodes = format_lyrics_nodes(title, song_id, lyrics, **options)
+                if not nodes:
+                    return
+                try:
+                    await self._send_lyrics_forward(event, nodes)
+                    return
+                except Exception as error:
+                    logger.warning(f"歌词合并转发失败，改发单条消息: {type(error).__name__}")
+            text = format_lyrics_message(title, song_id, lyrics, **options)
             if text:
                 await self._send_trackable_text(event, text)
         except Exception as error:
