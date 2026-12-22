@@ -241,6 +241,21 @@ class MusicAPI:
             self._info_cache[song_id] = (time.monotonic() + ttl, info, art)
             return info, art
 
+    async def get_song_metadata(self, song_id: int) -> tuple[str, str] | None:
+        """Resolve (title, artist) from cache or song/detail without credentials."""
+        cached = self._info_cache.get(song_id)
+        if cached and cached[0] > time.monotonic():
+            return cached[1].title, cached[1].artist
+        data = await self._get_json(
+            self._api_url("song/detail"),
+            params={"ids": song_id},
+            use_auth=False,
+        )
+        info = parse_song_info(song_id, {"song/detail": data})
+        if not info:
+            return None
+        return info.title, info.artist
+
     async def get_cover(self, song_id: int) -> str:
         """通过 meting API 获取封面真实地址"""
         info_url = f"https://api.qijieya.cn/meting/?type=song&id={song_id}"

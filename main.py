@@ -66,7 +66,7 @@ class LibraryUploadSession:
     processed_message_ids: set[str] = field(default_factory=set)
 
 
-@register("music_pro", "一只小白", "点歌插件Pro", "v1.10.1")
+@register("music_pro", "一只小白", "点歌插件Pro", "v1.10.2")
 class MusicPlugin(Star):
 
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -720,6 +720,7 @@ class MusicPlugin(Star):
             info, art = await self.music.get_song_info(int(song["id"]))
             if not info:
                 return
+            self._apply_song_metadata(song, info.title, info.artist)
             audio = ""
             if source:
                 quality = QUALITY_DISPLAY_NAMES.get(source.quality, source.quality)
@@ -954,11 +955,22 @@ class MusicPlugin(Star):
         return False
 
     @staticmethod
+    def _apply_song_metadata(song: dict, title: str, artist: str) -> None:
+        if title and (not song.get("name") or song.get("name") == "网易云音乐"):
+            song["name"] = title
+        if artist and (
+            not song.get("artist") or str(song.get("artist")) == str(song.get("id"))
+        ):
+            song["artist"] = artist
+
+    @staticmethod
     def _download_filename(song: dict, audio_url: str, *, extension: str = "") -> str:
         extension = extension or Path(urlsplit(audio_url).path).suffix.lower()
         if extension not in {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".wav"}:
             extension = ".mp3"
-        stem = f"{song.get('name', '')}-{song.get('artist', '')}"
+        name = str(song.get("name", "")).strip()
+        artist = str(song.get("artist", "")).strip()
+        stem = f"{name}-{artist}" if name and artist else name or artist
         stem = re.sub(r'[\x00-\x1f<>:"/\\|?*]', "_", stem)
         stem = re.sub(r"\s+", " ", stem).strip(" .")
         if not stem:
@@ -1244,6 +1256,15 @@ class MusicPlugin(Star):
                 await event.send(event.plain_result("未获取到完整音源，已跳过下载。"))
                 return
             await self._send_song_info(event, song, source)
+            if song.get("name") == "网易云音乐":
+                try:
+                    metadata = await asyncio.wait_for(
+                        self.music.get_song_metadata(int(song["id"])), timeout=3
+                    )
+                    if metadata:
+                        self._apply_song_metadata(song, *metadata)
+                except Exception as error:
+                    logger.debug(f"跳过补全歌曲名称: {type(error).__name__}")
             filename = self._download_filename(song, source.url, extension=source.extension)
             title = " ".join(song["name"].split())[:100]
             if title == "网易云音乐":

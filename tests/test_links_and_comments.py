@@ -127,3 +127,54 @@ def test_schema_has_link_switch_on_by_default():
     schema = json.loads((Path(__file__).resolve().parents[1] / "_conf_schema.json")
                         .read_text("utf-8"))
     assert schema["auto_download_music_link"]["default"] is True
+
+
+def test_link_download_uses_resolved_song_name():
+    async def run():
+        plugin = link_plugin()
+        plugin.music.get_song_metadata = AsyncMock(return_value=("Sweety Love", "chia"))
+        await plugin.on_music_card(card_event("https://music.163.com/song?id=27605584"))
+        await asyncio.gather(*plugin._background_tasks)
+        plugin.music.get_song_metadata.assert_awaited_once_with(27605584)
+        filename = plugin._send_aiocqhttp_download_file.await_args.args[1]
+        assert filename == "Sweety Love-chia.flac"
+        await plugin.terminate()
+
+    asyncio.run(run())
+
+
+def test_link_download_reuses_poster_metadata_without_extra_lookup():
+    async def run():
+        plugin = link_plugin()
+        del plugin._send_song_info  # run real _send_song_info
+        plugin.music.get_song_info = AsyncMock(
+            return_value=(SongInfo(27605584, "Sweety Love", "chia"), b"")
+        )
+        plugin.music.get_song_metadata = AsyncMock()
+        await plugin.on_music_card(card_event("https://music.163.com/song?id=27605584"))
+        await asyncio.gather(*plugin._background_tasks)
+        plugin.music.get_song_metadata.assert_not_awaited()
+        filename = plugin._send_aiocqhttp_download_file.await_args.args[1]
+        assert filename == "Sweety Love-chia.flac"
+        await plugin.terminate()
+
+    asyncio.run(run())
+
+
+def test_get_song_metadata_fetches_detail_without_cookie():
+    from core.music_api import MusicAPI
+
+    async def run():
+        api = MusicAPI("https://music.example", cookie="secret")
+        api._get_json = AsyncMock(return_value={
+            "code": 200,
+            "songs": [{"id": 27605584, "name": "Sweety Love", "ar": [{"name": "chia"}]}],
+        })
+        assert await api.get_song_metadata(27605584) == ("Sweety Love", "chia")
+        api._get_json.assert_awaited_once_with(
+            "https://music.example/song/detail",
+            params={"ids": 27605584},
+            use_auth=False,
+        )
+
+    asyncio.run(run())
