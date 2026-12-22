@@ -29,6 +29,19 @@ def _clock(seconds: int) -> str:
     return f"{seconds // 60:02}:{seconds % 60:02}"
 
 
+def _likes(count: int) -> str:
+    return f"{count} 赞" if count < 10000 else f"{count / 10000:.1f} 万赞"
+
+
+def _two_lines(text: str, size: int, width: int) -> tuple[str, str]:
+    """Wrap into two lines; hide whatever does not fit behind an ellipsis."""
+    font = _font(size)
+    cut = len(text)
+    while cut and font.getlength(text[:cut]) > width:
+        cut -= 1
+    return text[:cut], (_fit(text[cut:], size, width) if text[cut:] else "")
+
+
 def _listening_tip(info: SongInfo) -> tuple[str, str] | None:
     """Keep explanations tied to known attributes, without guessing the song's story."""
     if "歌声合成" in info.genre:
@@ -151,7 +164,16 @@ def render_poster(info: SongInfo, art: bytes = b"", audio: str = "") -> bytes:
         facts.append(("网易云", "   ·   ".join(stats)))
     rows = [(k, v) for k, v in facts if v]
     y = 484 + (226 if info.bpm else 0)
-    tip = _listening_tip(info)
+    if info.hot_comment:
+        user = _fit(info.hot_comment_user, 33, 430) if info.hot_comment_user else ""
+        tip = (
+            "热门评论" + (f"   /   {user}" if user else ""),
+            info.hot_comment,
+            _likes(info.hot_comment_likes) if info.hot_comment_likes else "",
+        )
+    else:
+        guide = _listening_tip(info)
+        tip = ("听听看   /   " + guide[0], guide[1], "") if guide else None
     height = y + len(rows) * 76 + 130 + (195 if tip else 0)
     pic = Image.new("RGB", (WIDTH, height), PAPER)
     draw = ImageDraw.Draw(pic)
@@ -223,13 +245,14 @@ def render_poster(info: SongInfo, art: bytes = b"", audio: str = "") -> bytes:
         y += 76
         draw.line((50, y, 950, y), ROW_LINE, 1)
     if tip:
-        topic, explanation = tip
-        text(51, y+48, "听听看   /   " + topic, 33, INK, 1)
-        cut = len(_fit(explanation, 31, 894)) - 1
-        if explanation[cut:cut+1] in "，。？、":
-            cut -= 1
-        text(51, y+101, explanation[:cut], 31, MUTED)
-        text(51, y+146, explanation[cut:], 31, MUTED)
+        heading, body, side = tip
+        text(51, y+48, heading, 33, INK, 1)
+        if side:
+            text(949, y+48, side, 27, MUTED, anchor="rm")
+        first, second = _two_lines(body, 31, 894)
+        text(51, y+101, first, 31, MUTED)
+        if second:
+            text(51, y+146, second, 31, MUTED)
         y += 195
         draw.line((50, y, 950, y), ROW_LINE, 1)
     draw.rectangle((51, y+47, 60, y+81), CORAL)

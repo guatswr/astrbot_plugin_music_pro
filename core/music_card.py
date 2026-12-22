@@ -56,3 +56,16 @@ def parse_music_card(kind: str, payload: object) -> dict | None:
         "name": name if isinstance(name, str) and name.strip() else "网易云音乐",
         "artist": artist if isinstance(artist, str) and artist.strip() else str(song_id),
     }
+
+
+def parse_music_link(text: object) -> dict | None:
+    """Find a NetEase single-song URL in plain text, without opening it."""
+    if not isinstance(text, str):
+        return None
+    for match in re.finditer(
+        r"https?://(?:[A-Za-z0-9-]+\.)?music\.163\.com/[^\s<>\"']+", text[:4000]
+    ):
+        song_id = _jump_id(match[0].rstrip(")）]】,，.。!！"))
+        if song_id:
+            return {"id": song_id, "name": "网易云音乐", "artist": str(song_id)}
+    return None

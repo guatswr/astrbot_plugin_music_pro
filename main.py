@@ -19,7 +19,7 @@ from astrbot.core.config.astrbot_config import AstrBotConfig
 
 from .core.music_api import DOWNLOAD_LEVELS, DownloadSource, DownloadTooLargeError, MusicAPI
 from .core.lyrics import format_lyrics_message
-from .core.music_card import parse_music_card
+from .core.music_card import parse_music_card, parse_music_link
 from .core.card_signer import CardSigner
 from .core.local_library import LocalMusicLibrary
 
@@ -66,7 +66,7 @@ class LibraryUploadSession:
     processed_message_ids: set[str] = field(default_factory=set)
 
 
-@register("music_pro", "一只小白", "点歌插件Pro", "v1.9.1")
+@register("music_pro", "一只小白", "点歌插件Pro", "v1.10.0")
 class MusicPlugin(Star):
 
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -1186,13 +1186,16 @@ class MusicPlugin(Star):
     @filter.event_message_type(filter.EventMessageType.ALL, priority=900)
     async def on_music_card(self, event: AstrMessageEvent) -> None:
         if (
-            not self.cfg.get("auto_download_music_card", True)
-            or not self._is_aiocqhttp_event(event)
+            not self._is_aiocqhttp_event(event)
             or not event.get_group_id()
             or str(event.get_sender_id()) == str(event.get_self_id())
         ):
             return
-        song = self._shared_song(event)
+        song = None
+        if self.cfg.get("auto_download_music_card", True):
+            song = self._shared_song(event)
+        if not song and self.cfg.get("auto_download_music_link", True):
+            song = parse_music_link(getattr(event, "message_str", None))
         if not song:
             return
         message_id = self._event_message_id(event)

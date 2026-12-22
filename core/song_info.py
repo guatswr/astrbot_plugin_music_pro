@@ -122,6 +122,21 @@ class SongInfo:
     comments: int | None = None
     mv: bool = False
     chorus: tuple[int, int] | None = None
+    hot_comment: str = ""
+    hot_comment_user: str = ""
+    hot_comment_likes: int = 0
+
+
+def _hot_comment(response: object) -> tuple[str, str, int]:
+    """Pick the most liked public comment from the first comment page."""
+    best = ("", "", -1)
+    for item in _rows(_obj(response).get("hotComments")):
+        content = _text(item.get("content"))
+        likes = item.get("likedCount")
+        likes = likes if type(likes) is int and likes >= 0 else 0
+        if content and likes > best[2]:
+            best = (content, _text(_obj(item.get("user")).get("nickname")), likes)
+    return (best[0], best[1], max(best[2], 0)) if best[0] else ("", "", 0)
 
 
 def parse_song_info(song_id: int, responses: dict) -> SongInfo | None:
@@ -162,6 +177,7 @@ def parse_song_info(song_id: int, responses: dict) -> SongInfo | None:
                 if end - start >= 1000:
                     chorus = start // 1000, end // 1000
                     break
+    hot = _hot_comment(responses.get("comment/music"))
     return SongInfo(
         song_id=song_id, title=title,
         artist=" / ".join(filter(None, (_text(a.get("name")) for a in _rows(track.get("ar"))))),
@@ -176,4 +192,5 @@ def parse_song_info(song_id: int, responses: dict) -> SongInfo | None:
         comments=comments if type(comments) is int and comments >= 0 else None,
         mv=type(mv) is int and mv > 0,
         chorus=chorus,
+        hot_comment=hot[0], hot_comment_user=hot[1], hot_comment_likes=hot[2],
     )

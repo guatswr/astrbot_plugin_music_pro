@@ -36,6 +36,12 @@
         "type": "bool",
         "default": true
     },
+    "auto_download_music_link": {
+        "description": "自动下载网易云歌曲链接",
+        "hint": "在 aiocqhttp 群聊中收到网易云单曲链接（如 https://music.163.com/#/song?id=...）时，自动上传歌曲群文件，音质规则与卡片下载相同，默认无损优先",
+        "type": "bool",
+        "default": true
+    },
     "download_quality": {
         "description": "歌曲下载音质",
         "hint": "下载文件使用的音质。standard 标准；higher 较高；exhigh 极高；lossless 无损；hires Hi-Res。高音质文件更大，上传耗时更长",
