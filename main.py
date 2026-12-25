@@ -35,9 +35,11 @@ from .core.broadcast import (
     format_broadcast_report,
     format_confirm_prompt,
     format_greeting_prompt,
+    format_group_selection_prompt,
     parse_broadcast_interval,
     parse_excluded_groups,
     parse_group_list,
+    parse_group_selection,
 )
 
 
@@ -83,7 +85,7 @@ class LibraryUploadSession:
     processed_message_ids: set[str] = field(default_factory=set)
 
 
-@register("music_pro", "一只小白", "点歌插件Pro", "v1.12.0")
+@register("music_pro", "一只小白", "点歌插件Pro", "v1.12.1")
 class MusicPlugin(Star):
 
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -1646,8 +1648,8 @@ class MusicPlugin(Star):
                 cleanup_message_ids=cleanup_message_ids,
             )
         elif pending.operation == "broadcast":
-            logger.info(f"收到群发序号 {idx + 1}，进入祝福语录入")
-            await self._start_broadcast_greeting(
+            logger.info(f"收到群发序号 {idx + 1}，进入群聊勾选")
+            await self._start_broadcast_group_selection(
                 event,
                 pending.songs[idx],
                 cleanup_message_ids=cleanup_message_ids,
@@ -1830,7 +1832,7 @@ class MusicPlugin(Star):
                 )
         return False
 
-    async def _start_broadcast_greeting(
+    async def _start_broadcast_group_selection(
         self,
         event: AstrMessageEvent,
         song: dict,
@@ -1850,8 +1852,8 @@ class MusicPlugin(Star):
                 "获取群聊列表失败，请检查 OneBot / NapCat 连接状态后重试",
             )
             return
-        groups, excluded_count = group_result
-        if not groups:
+        available_groups, excluded_count = group_result
+        if not available_groups:
             await self._send_trackable_text(
                 event,
                 "没有找到可群发的目标群聊（机器人尚未加入群聊或已全部被排除）",
@@ -1864,14 +1866,18 @@ class MusicPlugin(Star):
             await self._recall_messages(event, *previous.message_ids)
 
         session = BroadcastSession(
-            stage="greeting",
+            stage="groups",
             song=song,
-            groups=groups,
+            available_groups=available_groups,
             excluded_count=excluded_count,
         )
         self._broadcast_sessions[key] = session
         self._reset_broadcast_timeout(key, event)
-        prompt = format_greeting_prompt(song, groups, excluded_count)
+        prompt = format_group_selection_prompt(
+            song,
+            available_groups,
+            excluded_count,
+        )
         prompt_id = await self._send_trackable_text(event, prompt)
         if prompt_id is not None:
             session.message_ids.append(prompt_id)
@@ -2082,7 +2088,60 @@ class MusicPlugin(Star):
             )
             return
 
+        if session.stage == "groups":
+            selected, invalid = parse_group_selection(
+                message,
+                session.available_groups,
+            )
+            if not selected:
+                self._reset_broadcast_timeout(key, event)
+                bad_part = (
+                    f"无法识别：{', '.join(invalid[:5])}\n"
+                    if invalid
+                    else ""
+                )
+                reminder_id = await self._send_trackable_text(
+                    event,
+                    f"{bad_part}请回复“全部”，或输入列表中的序号（1-{len(session.available_groups)}）/ 群号"
+                    "（多个用空格或逗号分隔），回复“/取消”退出。",
+                )
+                if reminder_id is not None:
+                    session.message_ids.append(reminder_id)
+                return
+
+            session.groups = selected
+            session.stage = "greeting"
+            self._reset_broadcast_timeout(key, event)
+            prompt = format_greeting_prompt(
+                session.song,
+                session.groups,
+                total_available=len(session.available_groups),
+                excluded_count=session.excluded_count,
+            )
+            await self._replace_broadcast_prompt(
+                event,
+                session,
+                prompt,
+                input_message_id,
+            )
+            return
+
         if session.stage == "greeting":
+            if message in {"重选", "/重选", "重选群聊"}:
+                session.stage = "groups"
+                self._reset_broadcast_timeout(key, event)
+                prompt = format_group_selection_prompt(
+                    session.song,
+                    session.available_groups,
+                    session.excluded_count,
+                )
+                await self._replace_broadcast_prompt(
+                    event,
+                    session,
+                    prompt,
+                    input_message_id,
+                )
+                return
             if message in {"跳过", "/跳过", "无", "不发"}:
                 session.greeting = ""
             elif len(message) > MAX_GREETING_LENGTH:
@@ -2103,12 +2162,29 @@ class MusicPlugin(Star):
                 session.song,
                 session.greeting,
                 session.groups,
-                session.excluded_count,
+                total_available=len(session.available_groups),
+                excluded_count=session.excluded_count,
             )
             await self._replace_broadcast_prompt(
                 event,
                 session,
                 confirm_text,
+                input_message_id,
+            )
+            return
+
+        if message in {"重选", "/重选", "重选群聊"}:
+            session.stage = "groups"
+            self._reset_broadcast_timeout(key, event)
+            prompt = format_group_selection_prompt(
+                session.song,
+                session.available_groups,
+                session.excluded_count,
+            )
+            await self._replace_broadcast_prompt(
+                event,
+                session,
+                prompt,
                 input_message_id,
             )
             return
@@ -2119,7 +2195,8 @@ class MusicPlugin(Star):
             prompt = format_greeting_prompt(
                 session.song,
                 session.groups,
-                session.excluded_count,
+                total_available=len(session.available_groups),
+                excluded_count=session.excluded_count,
             )
             await self._replace_broadcast_prompt(
                 event,
@@ -2162,7 +2239,7 @@ class MusicPlugin(Star):
         self._reset_broadcast_timeout(key, event)
         reminder_id = await self._send_trackable_text(
             event,
-            "请回复“确认”开始群发，回复“重填”修改祝福语，或回复“/取消”取消。",
+            "请回复“确认”开始群发，回复“重填”修改祝福语，回复“重选”重选群聊，或回复“/取消”取消。",
         )
         if reminder_id is not None:
             session.message_ids.append(reminder_id)

@@ -9,15 +9,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from astrbot_plugin_music_pro.core.broadcast import (
     MAX_GREETING_LENGTH,
+    MAX_LISTED_GROUPS,
     BroadcastGroup,
     BroadcastReport,
     BroadcastSession,
     GroupDeliveryResult,
     format_broadcast_report,
     format_confirm_prompt,
+    format_group_selection_prompt,
     parse_broadcast_interval,
     parse_excluded_groups,
     parse_group_list,
+    parse_group_selection,
 )
 from astrbot_plugin_music_pro.core.lyrics import LyricLine, Lyrics
 from astrbot_plugin_music_pro.core.music_api import DownloadSource, MusicAPI
@@ -132,12 +135,50 @@ def test_parse_group_list_deduplicates_filters_and_handles_malformed():
     assert parse_group_list("not-a-list") == ([], 0)
 
 
+def test_parse_group_selection_supports_all_indices_ranges_and_ids():
+    available = [
+        BroadcastGroup(1001, "群A"),
+        BroadcastGroup(1002, "群B"),
+        BroadcastGroup(1003, "群C"),
+        BroadcastGroup(1004, ""),
+    ]
+
+    assert parse_group_selection("全部", available) == (available, [])
+    assert parse_group_selection("all", available) == (available, [])
+    assert parse_group_selection("2", available) == ([available[1]], [])
+    assert parse_group_selection("1, 3、1", available) == ([available[0], available[2]], [])
+    assert parse_group_selection("2-4", available) == (available[1:4], [])
+    assert parse_group_selection("1003 1", available) == ([available[2], available[0]], [])
+    assert parse_group_selection("5", available) == ([], ["5"])
+    assert parse_group_selection("1 99999", available) == ([], ["99999"])
+    assert parse_group_selection("3-1", available) == ([], ["3-1"])
+    assert parse_group_selection("abc", available) == ([], ["abc"])
+
+
 def test_format_prompts_and_report():
     song = {"id": 1, "name": "新年快乐", "artist": "歌手"}
     groups = [BroadcastGroup(1001, "群A"), BroadcastGroup(1002, "群B")]
-    confirm = format_confirm_prompt(song, "祝大家新年快乐！", groups, excluded_count=1)
+
+    group_prompt = format_group_selection_prompt(song, groups, excluded_count=1)
+    assert "1. 群A (1001)" in group_prompt
+    assert "2. 群B (1002)" in group_prompt
+    assert "已按黑名单排除 1 个" in group_prompt
+
+    many_groups = [BroadcastGroup(10000 + i, f"群{i}") for i in range(MAX_LISTED_GROUPS + 3)]
+    long_prompt = format_group_selection_prompt(song, many_groups)
+    assert "另有 3 个群聊未展开" in long_prompt
+
+    confirm = format_confirm_prompt(
+        song,
+        "祝大家新年快乐！",
+        groups,
+        total_available=2,
+        excluded_count=1,
+    )
     assert "《新年快乐》- 歌手" in confirm
     assert "共 2 个群聊（已排除 1 个）" in confirm
+    assert "• 群A (1001)" in confirm
+    assert "• 群B (1002)" in confirm
     assert "祝福语 → 音乐卡片 → 音乐语音 → 音频文件 → 歌词" in confirm
     assert "祝大家新年快乐！" in confirm
 
@@ -203,7 +244,7 @@ def test_broadcast_command_validations():
     asyncio.run(run())
 
 
-def test_broadcast_interactive_flow_reenter_skip_and_confirm():
+def test_broadcast_interactive_flow_group_pick_reenter_skip_and_confirm():
     async def run():
         action = AsyncMock(
             side_effect=lambda name, **kwargs: (
@@ -211,8 +252,9 @@ def test_broadcast_interactive_flow_reenter_skip_and_confirm():
                     "status": "ok",
                     "retcode": 0,
                     "data": [
-                        {"group_id": 1001, "group_name": "群一"},
-                        {"group_id": 1002, "group_name": "群二"},
+                        {"group_id": 1001, "group_name": "测试一群"},
+                        {"group_id": 1002, "group_name": "排除群"},
+                        {"group_id": 1003, "group_name": "测试三群"},
                     ],
                 }
                 if name == "get_group_list"
@@ -231,14 +273,41 @@ def test_broadcast_interactive_flow_reenter_skip_and_confirm():
             operation="broadcast",
         )
 
-        # 1. Select song -> enters greeting stage
+        # 1. Select song -> enters interactive group selection stage with group names
         await plugin.on_selection(select_event)
         assert key in plugin._broadcast_sessions
-        assert plugin._broadcast_sessions[key].stage == "greeting"
-        assert [g.group_id for g in plugin._broadcast_sessions[key].groups] == [1001]
+        assert plugin._broadcast_sessions[key].stage == "groups"
+        assert [g.group_id for g in plugin._broadcast_sessions[key].available_groups] == [1001, 1003]
         assert plugin._broadcast_sessions[key].excluded_count == 1
+        prompt_texts = [
+            call.kwargs["message"][0]["data"]["text"]
+            for call in action.await_args_list
+            if call.args[0] == "send_private_msg"
+        ]
+        assert any("1. 测试一群 (1001)" in t and "2. 测试三群 (1003)" in t for t in prompt_texts)
 
-        # 2. Overlong greeting rejected
+        # 2. Invalid group selection stays in groups stage
+        bad_group_event = FakeEvent(message="99", group="", message_id=101, call_action=action)
+        await plugin.on_broadcast_input(bad_group_event)
+        assert plugin._broadcast_sessions[key].stage == "groups"
+
+        # 3. Pick a single group by index -> enters greeting stage
+        pick_event = FakeEvent(message="2", group="", message_id=102, call_action=action)
+        await plugin.on_broadcast_input(pick_event)
+        assert plugin._broadcast_sessions[key].stage == "greeting"
+        assert [g.group_id for g in plugin._broadcast_sessions[key].groups] == [1003]
+
+        # 4. Re-pick groups from greeting stage -> select 全部
+        repick_event = FakeEvent(message="重选", group="", message_id=103, call_action=action)
+        await plugin.on_broadcast_input(repick_event)
+        assert plugin._broadcast_sessions[key].stage == "groups"
+
+        all_event = FakeEvent(message="全部", group="", message_id=104, call_action=action)
+        await plugin.on_broadcast_input(all_event)
+        assert plugin._broadcast_sessions[key].stage == "greeting"
+        assert [g.group_id for g in plugin._broadcast_sessions[key].groups] == [1001, 1003]
+
+        # 5. Overlong greeting rejected
         long_event = FakeEvent(
             message="祝" * (MAX_GREETING_LENGTH + 1),
             group="",
@@ -248,7 +317,7 @@ def test_broadcast_interactive_flow_reenter_skip_and_confirm():
         await plugin.on_broadcast_input(long_event)
         assert plugin._broadcast_sessions[key].stage == "greeting"
 
-        # 3. Valid greeting -> confirm stage
+        # 6. Valid greeting -> confirm stage
         greet_event = FakeEvent(
             message="祝大家节日快乐！",
             group="",
@@ -263,28 +332,43 @@ def test_broadcast_interactive_flow_reenter_skip_and_confirm():
         await plugin.on_broadcast_input(greet_event)
         assert plugin._broadcast_sessions[key].stage == "confirm"
 
-        # 4. Re-enter greeting
+        # 7. Re-enter greeting
         reenter_event = FakeEvent(message="重填", group="", message_id=13, call_action=action)
         await plugin.on_broadcast_input(reenter_event)
         assert plugin._broadcast_sessions[key].stage == "greeting"
 
-        # 5. Skip greeting
+        # 8. Skip greeting -> confirm -> re-pick single group by group_id
         skip_event = FakeEvent(message="跳过", group="", message_id=14, call_action=action)
         await plugin.on_broadcast_input(skip_event)
         assert plugin._broadcast_sessions[key].stage == "confirm"
         assert plugin._broadcast_sessions[key].greeting == ""
 
-        # 6. Unknown confirm text keeps session
+        repick_from_confirm = FakeEvent(message="重选", group="", message_id=141, call_action=action)
+        await plugin.on_broadcast_input(repick_from_confirm)
+        assert plugin._broadcast_sessions[key].stage == "groups"
+
+        pick_by_id = FakeEvent(message="1001", group="", message_id=142, call_action=action)
+        await plugin.on_broadcast_input(pick_by_id)
+        assert plugin._broadcast_sessions[key].stage == "greeting"
+        assert [g.group_id for g in plugin._broadcast_sessions[key].groups] == [1001]
+
+        skip_again = FakeEvent(message="跳过", group="", message_id=143, call_action=action)
+        await plugin.on_broadcast_input(skip_again)
+        assert plugin._broadcast_sessions[key].stage == "confirm"
+
+        # 9. Unknown confirm text keeps session
         unknown_event = FakeEvent(message="嗯？", group="", message_id=15, call_action=action)
         await plugin.on_broadcast_input(unknown_event)
         assert plugin._broadcast_sessions[key].stage == "confirm"
 
-        # 7. Confirm starts background broadcast and clears session
+        # 10. Confirm starts background broadcast with only the chosen group
         confirm_event = FakeEvent(message="确认", group="", message_id=16, call_action=action)
         await plugin.on_broadcast_input(confirm_event)
         assert key not in plugin._broadcast_sessions
         await asyncio.gather(*list(plugin._background_tasks))
         plugin._execute_broadcast.assert_awaited_once()
+        delivered_session = plugin._execute_broadcast.await_args.args[1]
+        assert [g.group_id for g in delivered_session.groups] == [1001]
         assert "bot-1" not in plugin._broadcast_running
         await plugin.terminate()
 
@@ -297,7 +381,7 @@ def test_broadcast_cancel_and_empty_group_list():
         fail_action = AsyncMock(side_effect=RuntimeError("offline"))
         plugin = make_broadcast_plugin()
         event = FakeEvent(message="1", call_action=fail_action)
-        await plugin._start_broadcast_greeting(event, {"id": 1, "name": "S", "artist": "A"})
+        await plugin._start_broadcast_group_selection(event, {"id": 1, "name": "S", "artist": "A"})
         assert not plugin._broadcast_sessions
         assert "获取群聊列表失败" in event.sent[0]
 
@@ -307,7 +391,7 @@ def test_broadcast_cancel_and_empty_group_list():
         )
         plugin_ex = make_broadcast_plugin({"broadcast_exclude_groups": "1001"})
         event2 = FakeEvent(message="1", call_action=empty_action)
-        await plugin_ex._start_broadcast_greeting(event2, {"id": 1, "name": "S", "artist": "A"})
+        await plugin_ex._start_broadcast_group_selection(event2, {"id": 1, "name": "S", "artist": "A"})
         assert not plugin_ex._broadcast_sessions
         # Message sent via direct OneBot send_group_msg
         sent_texts = [
@@ -322,9 +406,9 @@ def test_broadcast_cancel_and_empty_group_list():
         cancel_event = FakeEvent(message="/取消", message_id=444, call_action=ok_action)
         key = plugin._selection_key(cancel_event)
         plugin._broadcast_sessions[key] = BroadcastSession(
-            stage="greeting",
+            stage="groups",
             song={"id": 1, "name": "S", "artist": "A"},
-            groups=[BroadcastGroup(1001, "G1")],
+            available_groups=[BroadcastGroup(1001, "G1")],
             message_ids=[222],
         )
         await plugin.on_broadcast_input(cancel_event)
