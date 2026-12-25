@@ -18,3 +18,16 @@ def test_download_quality_is_configurable():
     download_quality = schema["download_quality"]
     assert download_quality["default"] == "lossless"
     assert "hires" in download_quality["options"]
+
+
+def test_broadcast_settings_are_configurable():
+    schema_path = Path(__file__).resolve().parents[1] / "_conf_schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+
+    exclude = schema["broadcast_exclude_groups"]
+    assert exclude["type"] == "string"
+    assert exclude["default"] == ""
+
+    interval = schema["broadcast_interval_seconds"]
+    assert interval["type"] == "int"
+    assert interval["default"] == 3

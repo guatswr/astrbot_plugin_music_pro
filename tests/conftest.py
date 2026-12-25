@@ -19,10 +19,15 @@ except ModuleNotFoundError:
         command = _decorator
         event_message_type = _decorator
         llm_tool = _decorator
+        permission_type = _decorator
         regex = _decorator
 
     class EventMessageType:
         ALL = object()
+
+    class PermissionType:
+        ADMIN = object()
+        MEMBER = object()
 
     class Star:
         def __init__(self, context=None):
@@ -83,6 +88,7 @@ except ModuleNotFoundError:
     modules["astrbot.api"].logger = Logger()
     modules["astrbot.api.event"].filter = Decorators()
     modules["astrbot.api.event"].filter.EventMessageType = EventMessageType
+    modules["astrbot.api.event"].filter.PermissionType = PermissionType
     modules["astrbot.api.event"].AstrMessageEvent = object
     modules["astrbot.api.star"].Context = object
     modules["astrbot.api.star"].Star = Star

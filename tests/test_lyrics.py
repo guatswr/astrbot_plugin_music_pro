@@ -242,7 +242,7 @@ def test_private_chat_gets_nothing_and_any_group_gets_lyrics():
     asyncio.run(run())
 
 
-def test_same_operation_sends_once_and_card_download_never_does():
+def test_same_operation_sends_once_and_card_download_sends_lyrics():
     async def run():
         plugin = lyric_plugin()
         event = FakeEvent()
@@ -252,10 +252,13 @@ def test_same_operation_sends_once_and_card_download_never_does():
         plugin._send_lyrics_forward.assert_awaited_once()
 
         plugin.music.get_lyrics.reset_mock()
+        plugin._send_lyrics_forward.reset_mock()
+        plugin._send_aiocqhttp_message = AsyncMock(return_value=11)
         plugin._send_aiocqhttp_download_file = AsyncMock(return_value=True)
         await plugin._upload_card_song(FakeEvent(message_id=303), dict(SONG))
-        assert not plugin._background_tasks
-        plugin.music.get_lyrics.assert_not_awaited()
+        await settle(plugin)
+        plugin.music.get_lyrics.assert_awaited_once_with(1)
+        plugin._send_lyrics_forward.assert_awaited_once()
         await plugin.terminate()
 
     asyncio.run(run())

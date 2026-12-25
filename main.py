@@ -25,6 +25,20 @@ from .core.music_card import parse_music_card, parse_music_link
 from .core.card_signer import CardSigner
 from .core.local_library import LocalMusicLibrary
 from .core.daily import BEIJING, DailyHistory, DailyPlan, GroupTarget, parse_plans
+from .core.broadcast import (
+    BROADCAST_SESSION_TIMEOUT,
+    MAX_GREETING_LENGTH,
+    BroadcastGroup,
+    BroadcastReport,
+    BroadcastSession,
+    GroupDeliveryResult,
+    format_broadcast_report,
+    format_confirm_prompt,
+    format_greeting_prompt,
+    parse_broadcast_interval,
+    parse_excluded_groups,
+    parse_group_list,
+)
 
 
 VOICE_LOADING_ESTIMATES = {
@@ -69,7 +83,7 @@ class LibraryUploadSession:
     processed_message_ids: set[str] = field(default_factory=set)
 
 
-@register("music_pro", "一只小白", "点歌插件Pro", "v1.11.0")
+@register("music_pro", "一只小白", "点歌插件Pro", "v1.12.0")
 class MusicPlugin(Star):
 
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -93,6 +107,8 @@ class MusicPlugin(Star):
         self._pending_selections: dict[str, PendingSelection] = {}
         self._selection_timeouts: dict[str, asyncio.Task] = {}
         self._library_uploads: dict[str, LibraryUploadSession] = {}
+        self._broadcast_sessions: dict[str, BroadcastSession] = {}
+        self._broadcast_running: set[str] = set()
         self._background_tasks: set[asyncio.Task] = set()
         self._recent_cards: deque[tuple[str, str, str]] = deque(maxlen=256)
         self._card_slots = asyncio.Semaphore(2)
@@ -183,6 +199,11 @@ class MusicPlugin(Star):
             for session in self._library_uploads.values()
             if session.timeout_task is not None
         )
+        timeout_tasks.extend(
+            session.timeout_task
+            for session in self._broadcast_sessions.values()
+            if session.timeout_task is not None
+        )
         for task in timeout_tasks:
             task.cancel()
         if timeout_tasks:
@@ -195,6 +216,8 @@ class MusicPlugin(Star):
         self._pending_selections.clear()
         self._selection_timeouts.clear()
         self._library_uploads.clear()
+        self._broadcast_sessions.clear()
+        self._broadcast_running.clear()
         self._background_tasks.clear()
         self._library_voice_locks.clear()
         await self.music.close()
@@ -261,11 +284,12 @@ class MusicPlugin(Star):
             pending = self._clear_pending_selection(key)
             if pending and pending.prompt_message_id is not None:
                 await self._recall_messages(event, pending.prompt_message_id)
-            command = (
-                "/下载歌曲 歌名"
-                if pending and pending.operation == "download"
-                else "/点歌 歌名"
-            )
+            if pending and pending.operation == "download":
+                command = "/下载歌曲 歌名"
+            elif pending and pending.operation == "broadcast":
+                command = "/点歌群发 歌名"
+            else:
+                command = "/点歌 歌名"
             await event.send(
                 event.plain_result(f"选择时间到啦，请重新告诉亚托莉：{command}")
             )
@@ -857,7 +881,7 @@ class MusicPlugin(Star):
         self._lyrics_pending = max(0, self._lyrics_pending - 1)
 
     async def _send_lyrics_forward(
-        self, event: AstrMessageEvent, texts: list[str]
+        self, event: AstrMessageEvent | GroupTarget, texts: list[str]
     ) -> None:
         """Send lyric chunks as one merged-forward message in the same group."""
         self_id = str(event.get_self_id() or "").strip()
@@ -890,6 +914,8 @@ class MusicPlugin(Star):
             self._ensure_onebot_success(response, "send_group_forward_msg")
             return
         except Exception as direct_error:
+            if isinstance(event, GroupTarget):
+                raise direct_error
             logger.warning(
                 f"send_group_forward_msg 失败，尝试 AstrBot Nodes 合并转发: {direct_error}"
             )
@@ -1121,7 +1147,7 @@ class MusicPlugin(Star):
     ) -> bool:
         response = None
         try:
-            if isinstance(event, GroupTarget):
+            if isinstance(event, GroupTarget) and not event.self_id:
                 login = await asyncio.wait_for(event.bot.api.call_action("get_login_info"), 5)
                 event.self_id = str(login.get("data", login)["user_id"])
             response = await asyncio.wait_for(
@@ -1379,6 +1405,26 @@ class MusicPlugin(Star):
             title = " ".join(song["name"].split())[:100]
             if title == "网易云音乐":
                 title = f"网易云单曲 {song['id']}"
+
+            voice_url = ""
+            try:
+                voice_url = await self.music.get_song_url(
+                    song["id"],
+                    allow_preview=False,
+                )
+            except Exception as error:
+                logger.warning(f"获取语音直链失败，改用下载音源: {type(error).__name__}")
+            voice_url = voice_url or source.url
+            voice_sent = False
+            try:
+                await self._send_aiocqhttp_message(
+                    event,
+                    [{"type": "record", "data": {"file": voice_url}}],
+                )
+                voice_sent = True
+            except Exception as error:
+                logger.warning(f"卡片/链接语音发送失败，继续上传文件: {type(error).__name__}")
+
             notice_id = await self._send_download_loading_notice(
                 event, title, source.quality, "lossless"
             )
@@ -1390,7 +1436,7 @@ class MusicPlugin(Star):
                 await self._recall_messages(event, notice_id)
             if not sent:
                 await event.send(event.plain_result("歌曲文件上传失败，请检查群文件权限和容量。"))
-            elif song.get("source") == "link":
+            if voice_sent or sent:
                 self._schedule_lyrics(event, {**song, "name": title})
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=1100)
@@ -1547,6 +1593,9 @@ class MusicPlugin(Star):
         previous_upload = self._clear_library_upload(key)
         if previous_upload:
             await self._recall_messages(event, *previous_upload.message_ids)
+        previous_broadcast = self._clear_broadcast_session(key)
+        if previous_broadcast:
+            await self._recall_messages(event, *previous_broadcast.message_ids)
         session = LibraryUploadSession()
         command_message_id = self._event_message_id(event)
         if command_message_id is not None:
@@ -1596,6 +1645,13 @@ class MusicPlugin(Star):
                 pending.songs[idx],
                 cleanup_message_ids=cleanup_message_ids,
             )
+        elif pending.operation == "broadcast":
+            logger.info(f"收到群发序号 {idx + 1}，进入祝福语录入")
+            await self._start_broadcast_greeting(
+                event,
+                pending.songs[idx],
+                cleanup_message_ids=cleanup_message_ids,
+            )
         else:
             logger.info(f"收到选歌序号 {idx + 1}，开始发送歌曲")
             selected_song = pending.songs[idx]
@@ -1614,6 +1670,539 @@ class MusicPlugin(Star):
                     selected_song,
                     cleanup_message_ids=cleanup_message_ids,
                 )
+
+    # ---------- /点歌群发 ----------
+    def _clear_broadcast_session(self, key: str) -> BroadcastSession | None:
+        sessions = getattr(self, "_broadcast_sessions", None)
+        if sessions is None:
+            return None
+        session = sessions.pop(key, None)
+        if (
+            session
+            and session.timeout_task
+            and session.timeout_task is not asyncio.current_task()
+        ):
+            session.timeout_task.cancel()
+        return session
+
+    async def _expire_broadcast_session(
+        self,
+        key: str,
+        event: AstrMessageEvent,
+        expected_stage: str,
+    ) -> None:
+        try:
+            await asyncio.sleep(BROADCAST_SESSION_TIMEOUT)
+            session = self._broadcast_sessions.get(key)
+            if not session or session.stage != expected_stage:
+                return
+            expired = self._clear_broadcast_session(key)
+            if expired:
+                await self._recall_messages(event, *expired.message_ids)
+            await self._send_trackable_text(
+                event,
+                "点歌群发会话已超时，需要的话请重新发送 /点歌群发 歌名",
+            )
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            logger.warning(f"发送群发超时提示失败: {e}")
+
+    def _reset_broadcast_timeout(
+        self,
+        key: str,
+        event: AstrMessageEvent,
+    ) -> None:
+        session = self._broadcast_sessions.get(key)
+        if not session:
+            return
+        if session.timeout_task:
+            session.timeout_task.cancel()
+        session.timeout_task = asyncio.create_task(
+            self._expire_broadcast_session(key, event, session.stage)
+        )
+
+    async def _replace_broadcast_prompt(
+        self,
+        event: AstrMessageEvent,
+        session: BroadcastSession,
+        text: str,
+        *additional_message_ids: Any,
+    ) -> None:
+        recall_ids = list(session.message_ids)
+        if not event.is_private_chat():
+            recall_ids.extend(additional_message_ids)
+        await self._recall_messages(event, *recall_ids)
+        session.message_ids.clear()
+        message_id = await self._send_trackable_text(event, text)
+        if message_id is not None:
+            session.message_ids.append(message_id)
+
+    async def _fetch_broadcast_groups(
+        self,
+        event: AstrMessageEvent,
+    ) -> tuple[list[BroadcastGroup], int] | None:
+        try:
+            response = await asyncio.wait_for(
+                event.bot.api.call_action("get_group_list"),
+                timeout=10,
+            )
+            self._ensure_onebot_success(response, "get_group_list")
+        except Exception as error:
+            logger.warning(f"获取群聊列表失败: {type(error).__name__}: {error}")
+            return None
+        excluded = parse_excluded_groups(
+            self.cfg.get("broadcast_exclude_groups", "")
+        )
+        return parse_group_list(response, excluded)
+
+    async def _resolve_bot_self_id(self, event: AstrMessageEvent) -> str:
+        self_id = str(event.get_self_id() or "").strip()
+        if self_id.isdigit():
+            return self_id
+        try:
+            login = await asyncio.wait_for(
+                event.bot.api.call_action("get_login_info"),
+                timeout=5,
+            )
+            self._ensure_onebot_success(login, "get_login_info")
+            data = login.get("data", login) if isinstance(login, dict) else {}
+            user_id = str(data.get("user_id", "")).strip()
+            if user_id.isdigit():
+                return user_id
+        except Exception as error:
+            logger.warning(f"获取机器人自身账号失败: {type(error).__name__}")
+        return self_id
+
+    async def _prepare_broadcast_lyrics(
+        self,
+        song_id: int,
+        title: str,
+    ) -> tuple[list[str], str]:
+        try:
+            lyrics = await asyncio.wait_for(
+                self.music.get_lyrics(song_id),
+                timeout=LYRICS_TIMEOUT,
+            )
+            if not lyrics:
+                return [], ""
+            try:
+                max_lines = int(self.cfg.get("lyrics_max_lines", 4))
+            except (TypeError, ValueError):
+                max_lines = 4
+            options = dict(
+                max_lines=max_lines,
+                full=bool(self.cfg.get("lyrics_full_text", False)),
+                romaji=bool(self.cfg.get("lyrics_romaji", False)),
+            )
+            nodes = format_lyrics_nodes(title, song_id, lyrics, **options)
+            fallback_text = format_lyrics_message(title, song_id, lyrics, **options)
+            return nodes, fallback_text
+        except Exception as error:
+            logger.debug(f"群发跳过歌词获取: {type(error).__name__}")
+            return [], ""
+
+    async def _send_lyrics_to_target(
+        self,
+        target: GroupTarget,
+        nodes: list[str],
+        fallback_text: str,
+    ) -> bool:
+        if nodes:
+            try:
+                await self._send_lyrics_forward(target, nodes)
+                return True
+            except Exception as error:
+                logger.warning(
+                    f"群 {target.group_id} 歌词合并转发失败，改发单条消息: "
+                    f"{type(error).__name__}: {error}"
+                )
+        if fallback_text:
+            try:
+                await self._send_aiocqhttp_message(
+                    target,
+                    [{"type": "text", "data": {"text": fallback_text}}],
+                )
+                return True
+            except Exception as error:
+                logger.warning(
+                    f"群 {target.group_id} 歌词发送失败: {type(error).__name__}"
+                )
+        return False
+
+    async def _start_broadcast_greeting(
+        self,
+        event: AstrMessageEvent,
+        song: dict,
+        cleanup_message_ids: tuple[Any, ...] = (),
+    ) -> None:
+        recall_ids = (
+            cleanup_message_ids[:1]
+            if event.is_private_chat()
+            else cleanup_message_ids
+        )
+        await self._recall_messages(event, *recall_ids)
+
+        group_result = await self._fetch_broadcast_groups(event)
+        if group_result is None:
+            await self._send_trackable_text(
+                event,
+                "获取群聊列表失败，请检查 OneBot / NapCat 连接状态后重试",
+            )
+            return
+        groups, excluded_count = group_result
+        if not groups:
+            await self._send_trackable_text(
+                event,
+                "没有找到可群发的目标群聊（机器人尚未加入群聊或已全部被排除）",
+            )
+            return
+
+        key = self._selection_key(event)
+        previous = self._clear_broadcast_session(key)
+        if previous:
+            await self._recall_messages(event, *previous.message_ids)
+
+        session = BroadcastSession(
+            stage="greeting",
+            song=song,
+            groups=groups,
+            excluded_count=excluded_count,
+        )
+        self._broadcast_sessions[key] = session
+        self._reset_broadcast_timeout(key, event)
+        prompt = format_greeting_prompt(song, groups, excluded_count)
+        prompt_id = await self._send_trackable_text(event, prompt)
+        if prompt_id is not None:
+            session.message_ids.append(prompt_id)
+
+    async def _deliver_broadcast_to_group(
+        self,
+        target: GroupTarget,
+        group: BroadcastGroup,
+        *,
+        greeting: str,
+        card_json: str,
+        voice_url: str,
+        filename: str,
+        file_url: str,
+        file_size: int | None,
+        lyrics_nodes: list[str],
+        lyrics_text: str,
+    ) -> GroupDeliveryResult:
+        result = GroupDeliveryResult(
+            group_id=group.group_id,
+            group_name=group.group_name,
+        )
+
+        if greeting:
+            try:
+                await self._send_aiocqhttp_message(
+                    target,
+                    [{"type": "text", "data": {"text": greeting}}],
+                )
+                result.greeting_ok = True
+            except Exception as error:
+                logger.warning(
+                    f"群 {group.group_id} 群发祝福语失败: {type(error).__name__}"
+                )
+                result.greeting_ok = False
+
+        if card_json:
+            try:
+                await self._send_aiocqhttp_message(
+                    target,
+                    [{"type": "json", "data": {"data": card_json}}],
+                )
+                result.card_ok = True
+            except Exception as error:
+                logger.warning(
+                    f"群 {group.group_id} 群发音乐卡片失败: {type(error).__name__}"
+                )
+
+        if voice_url:
+            try:
+                await self._send_aiocqhttp_message(
+                    target,
+                    [{"type": "record", "data": {"file": voice_url}}],
+                )
+                result.voice_ok = True
+            except Exception as error:
+                logger.warning(
+                    f"群 {group.group_id} 群发语音失败: {type(error).__name__}"
+                )
+
+        if file_url and filename:
+            try:
+                result.file_ok = await self._send_aiocqhttp_download_file(
+                    target,
+                    filename,
+                    file_url,
+                    file_size,
+                )
+            except Exception as error:
+                logger.warning(
+                    f"群 {group.group_id} 群发音频文件失败: {type(error).__name__}"
+                )
+
+        if lyrics_nodes or lyrics_text:
+            result.lyrics_ok = await self._send_lyrics_to_target(
+                target,
+                lyrics_nodes,
+                lyrics_text,
+            )
+
+        return result
+
+    async def _execute_broadcast(
+        self,
+        event: AstrMessageEvent,
+        session: BroadcastSession,
+    ) -> None:
+        platform_id = event.get_platform_id()
+        running = getattr(self, "_broadcast_running", None)
+        if running is None:
+            running = set()
+            self._broadcast_running = running
+        running.add(platform_id)
+        try:
+            song = session.song
+            song_id = int(song["id"])
+            source = await self.music.get_download_source(
+                song_id,
+                self.music.download_quality,
+            )
+            voice_url = await self.music.get_song_url(song_id)
+            if not voice_url and source:
+                voice_url = source.url
+            if not voice_url and not source:
+                await self._send_trackable_text(
+                    event,
+                    f"呜……亚托莉暂时找不到《{song['name']}》的可用音源，已终止群发",
+                )
+                return
+
+            file_url = source.url if source else voice_url
+            file_size = source.size if source else None
+            filename = self._download_filename(
+                song,
+                file_url,
+                extension=source.extension if source else "",
+            )
+
+            cover = await self.music.get_cover(song_id)
+            card = None
+            try:
+                card = await self.signer.sign(
+                    url=f"https://music.163.com/song?id={song_id}",
+                    audio=voice_url,
+                    title=song["name"],
+                    desc=song["artist"],
+                    image=cover,
+                    type_="163",
+                )
+            except Exception as error:
+                logger.warning(f"群发卡片签名失败: {type(error).__name__}")
+            card_json = json.dumps(card, ensure_ascii=False) if card else ""
+
+            lyrics_nodes, lyrics_text = await self._prepare_broadcast_lyrics(
+                song_id,
+                str(song.get("name", "")),
+            )
+            self_id = await self._resolve_bot_self_id(event)
+            interval = parse_broadcast_interval(
+                self.cfg.get("broadcast_interval_seconds")
+            )
+
+            report = BroadcastReport(song=song)
+            for index, group in enumerate(session.groups):
+                target = GroupTarget(
+                    event.bot,
+                    group.group_id,
+                    self_id=self_id,
+                )
+                delivery = await self._deliver_broadcast_to_group(
+                    target,
+                    group,
+                    greeting=session.greeting,
+                    card_json=card_json,
+                    voice_url=voice_url,
+                    filename=filename,
+                    file_url=file_url,
+                    file_size=file_size,
+                    lyrics_nodes=lyrics_nodes,
+                    lyrics_text=lyrics_text,
+                )
+                report.results.append(delivery)
+                if index < len(session.groups) - 1 and interval > 0:
+                    await asyncio.sleep(interval)
+
+            await self._send_trackable_text(
+                event,
+                format_broadcast_report(report),
+            )
+        finally:
+            running.discard(platform_id)
+
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=1150)
+    async def on_broadcast_input(self, event: AstrMessageEvent):
+        key = self._selection_key(event)
+        session = self._broadcast_sessions.get(key)
+        if not session:
+            return
+
+        message = event.message_str.strip()
+        if message.startswith(("/点歌群发", "点歌群发")):
+            previous = self._clear_broadcast_session(key)
+            if previous:
+                await self._recall_messages(event, *previous.message_ids)
+            return
+
+        event.stop_event()
+        input_message_id = self._event_message_id(event)
+        if input_message_id is not None:
+            normalized_id = str(input_message_id)
+            if normalized_id in session.processed_message_ids:
+                return
+            session.processed_message_ids.add(normalized_id)
+
+        if not message:
+            return
+
+        if message in {"/取消", "取消", "/取消群发", "取消群发"}:
+            cancelled = self._clear_broadcast_session(key)
+            if cancelled:
+                recall_ids = list(cancelled.message_ids)
+                if not event.is_private_chat():
+                    recall_ids.append(input_message_id)
+                await self._recall_messages(event, *recall_ids)
+            await self._send_trackable_text(
+                event,
+                "好吧，亚托莉已取消这次点歌群发",
+            )
+            return
+
+        if session.stage == "greeting":
+            if message in {"跳过", "/跳过", "无", "不发"}:
+                session.greeting = ""
+            elif len(message) > MAX_GREETING_LENGTH:
+                self._reset_broadcast_timeout(key, event)
+                await self._replace_broadcast_prompt(
+                    event,
+                    session,
+                    f"祝福语太长啦（最多 {MAX_GREETING_LENGTH} 字），请精简后重新发送，或回复“/取消”退出",
+                    input_message_id,
+                )
+                return
+            else:
+                session.greeting = message
+
+            session.stage = "confirm"
+            self._reset_broadcast_timeout(key, event)
+            confirm_text = format_confirm_prompt(
+                session.song,
+                session.greeting,
+                session.groups,
+                session.excluded_count,
+            )
+            await self._replace_broadcast_prompt(
+                event,
+                session,
+                confirm_text,
+                input_message_id,
+            )
+            return
+
+        if message in {"重填", "修改", "/重填"}:
+            session.stage = "greeting"
+            self._reset_broadcast_timeout(key, event)
+            prompt = format_greeting_prompt(
+                session.song,
+                session.groups,
+                session.excluded_count,
+            )
+            await self._replace_broadcast_prompt(
+                event,
+                session,
+                prompt,
+                input_message_id,
+            )
+            return
+
+        if message.lower() in {"确认", "确定", "/确认", "开始", "y", "yes"}:
+            platform_id = event.get_platform_id()
+            if platform_id in self._broadcast_running:
+                await self._send_trackable_text(
+                    event,
+                    "当前平台已有正在进行的点歌群发任务，请等待完成后再试",
+                )
+                return
+            confirmed = self._clear_broadcast_session(key)
+            if not confirmed:
+                return
+            recall_ids = list(confirmed.message_ids)
+            if not event.is_private_chat():
+                recall_ids.append(input_message_id)
+            await self._recall_messages(event, *recall_ids)
+            await self._send_trackable_text(
+                event,
+                f"收到！正在准备音源并向 {len(confirmed.groups)} 个群聊依次群发"
+                f"《{confirmed.song['name']}》，完成后亚托莉会向你汇报结果♪",
+            )
+            self._broadcast_running.add(platform_id)
+            task = self._start_background_task(
+                self._execute_broadcast(event, confirmed),
+                f"群发歌曲《{confirmed.song['name']}》",
+            )
+            task.add_done_callback(
+                lambda _completed, pid=platform_id: self._broadcast_running.discard(pid)
+            )
+            return
+
+        self._reset_broadcast_timeout(key, event)
+        reminder_id = await self._send_trackable_text(
+            event,
+            "请回复“确认”开始群发，回复“重填”修改祝福语，或回复“/取消”取消。",
+        )
+        if reminder_id is not None:
+            session.message_ids.append(reminder_id)
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("点歌群发")
+    async def on_broadcast_search(self, event: AstrMessageEvent):
+        if not self._is_aiocqhttp_event(event):
+            yield event.plain_result("点歌群发目前仅支持 aiocqhttp (OneBot) 平台哦")
+            return
+        if self.music.configuration_error:
+            yield event.plain_result(
+                f"点歌服务配置无效：{self.music.configuration_error}，请联系管理员"
+            )
+            return
+        if event.get_platform_id() in self._broadcast_running:
+            yield event.plain_result("当前平台已有正在进行的点歌群发任务，请稍候完成后再试")
+            return
+
+        keyword = self._extract_keyword(
+            event.message_str,
+            prefixes=("/点歌群发", "点歌群发"),
+        )
+        if not keyword:
+            yield event.plain_result(
+                "请告诉亚托莉要群发的歌名，例如：/点歌群发 新年快乐"
+            )
+            return
+
+        key = self._selection_key(event)
+        previous_upload = self._clear_library_upload(key)
+        if previous_upload:
+            await self._recall_messages(event, *previous_upload.message_ids)
+        previous_broadcast = self._clear_broadcast_session(key)
+        if previous_broadcast:
+            await self._recall_messages(event, *previous_broadcast.message_ids)
+
+        error = await self._begin_selection(event, keyword, operation="broadcast")
+        if error:
+            yield event.plain_result(error)
 
     # ---------- /点歌 ----------
     @filter.command("点歌")

@@ -50,14 +50,14 @@
         "default": true
     },
     "auto_download_music_card": {
-        "description": "自动下载网易云音乐卡片",
-        "hint": "在 aiocqhttp 群聊中收到网易云单曲卡片时，自动上传歌曲群文件，优先无损，无损不可用时选择最高可用音质",
+        "description": "自动解析网易云音乐卡片",
+        "hint": "在 aiocqhttp 群聊中收到网易云单曲卡片时，自动发送听歌手册、音乐语音、无损优先歌曲群文件与歌词",
         "type": "bool",
         "default": true
     },
     "auto_download_music_link": {
-        "description": "自动下载网易云歌曲链接",
-        "hint": "在 aiocqhttp 群聊中收到网易云单曲链接（如 https://music.163.com/#/song?id=...）时，自动上传歌曲群文件，音质规则与卡片下载相同，默认无损优先",
+        "description": "自动解析网易云歌曲链接",
+        "hint": "在 aiocqhttp 群聊中收到网易云单曲链接（如 https://music.163.com/#/song?id=...）时，自动发送听歌手册、音乐语音、无损优先歌曲群文件与歌词",
         "type": "bool",
         "default": true
     },
@@ -91,5 +91,17 @@
         "hint": "仅在歌曲有同时间轴罗马音时附上，默认关闭",
         "type": "bool",
         "default": false
+    },
+    "broadcast_exclude_groups": {
+        "description": "群发排除群号",
+        "hint": "可选。不参与 /点歌群发 的 QQ 群号，多个群号用逗号、空格或换行分隔",
+        "type": "string",
+        "default": ""
+    },
+    "broadcast_interval_seconds": {
+        "description": "群发间隔（秒）",
+        "hint": "批量群发时相邻群聊之间的等待秒数（0-60），默认 3 秒，用于降低风控风险",
+        "type": "int",
+        "default": 3
     }
 }

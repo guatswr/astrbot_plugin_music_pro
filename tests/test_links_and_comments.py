@@ -111,27 +111,54 @@ def test_link_downloads_lossless_once_in_groups_only():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("sent", [True, False])
-def test_link_forwards_lyrics_once_only_after_successful_upload(sent):
+@pytest.mark.parametrize("voice_ok,file_ok", [
+    (True, True),
+    (False, True),
+    (True, False),
+    (False, False),
+])
+def test_link_delivers_poster_voice_file_and_lyrics(voice_ok, file_ok):
     async def run():
         plugin = link_plugin()
-        plugin._send_aiocqhttp_download_file.return_value = sent
+        plugin.music.get_song_url = AsyncMock(return_value="https://cdn.example/v.mp3")
+        plugin._send_aiocqhttp_download_file.return_value = file_ok
         plugin.music.get_song_metadata.return_value = ("Song", "Artist")
         plugin.music.get_lyrics.return_value = parse_lyrics({
             "lrc": {"lyric": "[00:01]first\n[00:02]second"},
             "tlyric": {"lyric": "[00:01]一\n[00:02]二"},
         })
         event = card_event(URL, group="123456")
+
+        async def fake_action(action, **kwargs):
+            if (
+                not voice_ok
+                and action == "send_group_msg"
+                and kwargs.get("message", [{}])[0].get("type") == "record"
+            ):
+                raise RuntimeError("voice failed")
+            return {"retcode": 0, "message_id": 9}
+
+        event.bot.api.call_action = AsyncMock(side_effect=fake_action)
         await plugin.on_music_card(event)
         await plugin.on_music_card(event)
         while plugin._background_tasks:
             await asyncio.gather(*plugin._background_tasks)
+
+        plugin._send_song_info.assert_awaited_once()
         plugin._send_aiocqhttp_download_file.assert_awaited_once()
+        records = [
+            call.kwargs["message"][0]
+            for call in event.bot.api.call_action.await_args_list
+            if call.args and call.args[0] == "send_group_msg"
+            and call.kwargs["message"][0].get("type") == "record"
+        ]
+        assert records == [{"type": "record", "data": {"file": "https://cdn.example/v.mp3"}}]
+
         forwards = [
             call.kwargs for call in event.bot.api.call_action.await_args_list
             if call.args and call.args[0] == "send_group_forward_msg"
         ]
-        if sent:
+        if voice_ok or file_ok:
             plugin.music.get_lyrics.assert_awaited_once_with(33367332)
             assert len(forwards) == 1
             assert forwards[0]["group_id"] == 123456
@@ -141,6 +168,61 @@ def test_link_forwards_lyrics_once_only_after_successful_upload(sent):
         else:
             plugin.music.get_lyrics.assert_not_awaited()
             assert not forwards
+        await plugin.terminate()
+
+    asyncio.run(run())
+
+
+def test_card_delivers_poster_voice_file_and_lyrics_in_order():
+    async def run():
+        order = []
+        plugin = link_plugin()
+
+        async def record_poster(*args, **kwargs):
+            order.append("poster")
+            return ""
+
+        async def record_file(*args, **kwargs):
+            order.append("file")
+            return True
+
+        plugin._send_song_info = AsyncMock(side_effect=record_poster)
+        plugin._send_aiocqhttp_download_file = AsyncMock(side_effect=record_file)
+        plugin.music.get_song_url = AsyncMock(return_value="https://cdn.example/voice.mp3")
+        plugin.music.get_lyrics.return_value = parse_lyrics({
+            "lrc": {"lyric": "[00:01]hello"},
+        })
+
+        card_json = json.dumps({
+            "meta": {
+                "music": {
+                    "jumpUrl": "https://y.music.163.com/m/song?id=12345",
+                    "title": "TestSong",
+                    "desc": "TestArtist",
+                    "musicUrl": "https://ignored.example/",
+                }
+            }
+        })
+        event = FakeEvent(
+            group="123456",
+            raw_message={"message": [{"type": "json", "data": {"data": card_json}}]},
+        )
+
+        async def fake_action(action, **kwargs):
+            if action == "send_group_msg":
+                msg_type = kwargs.get("message", [{}])[0].get("type")
+                if msg_type == "record":
+                    order.append("voice")
+            elif action == "send_group_forward_msg":
+                order.append("lyrics")
+            return {"retcode": 0, "message_id": 9}
+
+        event.bot = SimpleNamespace(api=SimpleNamespace(call_action=AsyncMock(side_effect=fake_action)))
+        await plugin.on_music_card(event)
+        while plugin._background_tasks:
+            await asyncio.gather(*plugin._background_tasks)
+
+        assert order == ["poster", "voice", "file", "lyrics"]
         await plugin.terminate()
 
     asyncio.run(run())

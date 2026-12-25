@@ -105,13 +105,16 @@ def test_card_upload_once_and_ignore_private_self_and_disabled():
         plugin.cfg["auto_download_music_card"] = True
         await plugin.on_music_card(event)
         await plugin.on_music_card(event)
-        await asyncio.gather(*plugin._background_tasks)
+        while plugin._background_tasks:
+            await asyncio.gather(*plugin._background_tasks)
         plugin._send_song_info.assert_awaited_once()
         plugin.music.get_download_source.assert_awaited_once_with(123, "lossless")
         assert [call.args[0] for call in action.await_args_list] == [
-            "send_group_msg", "upload_group_file", "delete_msg"
+            "send_group_msg", "send_group_msg", "upload_group_file", "delete_msg"
         ]
-        notice = action.await_args_list[0].kwargs["message"][0]["data"]["text"]
+        voice_msg = action.await_args_list[0].kwargs["message"][0]
+        assert voice_msg == {"type": "record", "data": {"file": url}}
+        notice = action.await_args_list[1].kwargs["message"][0]["data"]["text"]
         assert "暂时没拿到无损音质" in notice
         assert "《A/B》的极高音质版本，稍等哦～" in notice
         action.assert_awaited_with("delete_msg", message_id=99)
